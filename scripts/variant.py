@@ -216,15 +216,19 @@ def check(a):
         add("W", "W_MODEL", f"architectures {archs}: GLM-5.3-Flash checkpoints name {ARCH}")
     q = quant_config(c)
     if not q:
-        add("E", "E_QUANT", "no quantization_config: not converted yet (a merged GLM-5.3-Flash is ~640 GB in bf16; "
-            "merged into the FP8 release, its ~306 GiB plus a byte a weight for the tensors the adapter touched); "
+        add("E", "E_QUANT", "no quantization_config: not converted yet (a merged bf16 GLM-5.3-Flash is ~640 GB); "
             "convert it first (./scripts/variant.sh convert)")
         q = {}
+    elif q.get("quant_method") == "fp8":
+        # Z.AI's block-FP8 release, or Periscope's lora merge on it (which keeps quant_method fp8 and lists the
+        # modules it wrote in bf16 in modules_to_not_convert): either way the input to convert, not its output.
+        add("E", "E_QUANT", "quant_method 'fp8': block FP8 (a merge on the FP8 release, or the release itself), not "
+            "converted yet; this path serves EXL3 (./scripts/variant.sh convert)")
     elif q.get("quant_method") != "exl3":
         add("E", "E_QUANT", f"quant_method {q.get('quant_method')!r}: this path serves EXL3 "
             "(./scripts/variant.sh convert)")
     book = q.get("codebook")
-    if q and book not in CODEBOOKS:
+    if q.get("quant_method") == "exl3" and book not in CODEBOOKS:
         add("E", "E_QUANT", f"codebook {book!r}: the engine reads \"mcg\" or \"mul1\" (patch 0055); "
             "the stock checkpoint is mul1")
     for key in ("bits", "avg_bits"):

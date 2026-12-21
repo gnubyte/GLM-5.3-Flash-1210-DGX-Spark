@@ -27,7 +27,9 @@ STUB_PATH="$tmp/bin:$PATH"
 cat > "$tmp/plant.py" <<'PY'
 """plant.py KIND DIR [key=value ...]: a tiny GLM-5.3-Flash-shaped checkpoint. Tensors are header entries over zero
 bytes (the file is truncated to length, so large ones are sparse). Kinds: exl3 (converted, the stock's layout) and
-merged (unquantized bf16; fp8=merged: Periscope's lora merge on the block-FP8 release, fp8=base: that release itself).
+merged (unquantized bf16; fp8=merged: Periscope's lora merge on the block-FP8 release, fp8=base: that release itself;
+not_convert=listed: modules_to_not_convert names the vision tower, as some FP8 releases do, with no merge report;
+not_convert=empty: the merge report beside an empty modules_to_not_convert).
 Options change one thing each, for the bad cases."""
 import json, os, struct, sys
 
@@ -111,6 +113,10 @@ if opt.get("fp8"):
 if opt.get("fp8") == "merged":  # what lora merge writes: the merged modules listed, and its report beside them
     cfg["quantization_config"]["modules_to_not_convert"] = [f"{L}.layers.{i}.self_attn.o_proj" for i in (0, 1)]
     json.dump({"format": "periscope-lora-merge/1"}, open(os.path.join(d, "periscope-merge.json"), "w"))
+if opt.get("not_convert") == "listed":  # a release that keeps its vision tower unquantized and says so
+    cfg["quantization_config"]["modules_to_not_convert"] = ["model.visual"]
+elif opt.get("not_convert") == "empty":
+    cfg["quantization_config"]["modules_to_not_convert"] = []
 if opt.get("config") != "none":
     json.dump(cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
 specials = ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>",
@@ -157,6 +163,8 @@ plant exl3 "$M/mixcb" expert_k2=4 mixcb=1
 plant merged "$M/nogen" generation=none
 plant merged "$M/merged-fp8" fp8=merged
 plant merged "$M/fp8-base" fp8=base
+plant merged "$M/fp8-base-listed" fp8=base not_convert=listed
+plant merged "$M/fp8-merged-empty" fp8=merged not_convert=empty
 
 # v [VAR=value]... -- ARGS: scripts/variant.sh in the copy, with only these in its environment. Output in $out, status
 # in $rc.
@@ -193,6 +201,17 @@ if (( rc == 0 )) && has 'passes, 0 warning(s)' && has '[I_MODEL] start.sh reads 
 else no 'check: good' "rc=$rc; $out"; fi
 expect_check 'no config.json' refuse 'MODEL_DIR has no config.json' -- check "$M/noconfig"
 expect_check 'an unquantized (merged bf16) checkpoint' refuse 'no quantization_config' -- check "$M/merged"
+v -- check "$M/merged"
+if (( rc != 0 )) && has 'no quantization_config: not converted yet (a merged bf16 GLM-5.3-Flash is ~640 GB)' \
+  && ! has 'FP8'; then ok 'check: an unquantized checkpoint is called bf16, with no FP8 size'
+else no 'check: merged bf16 wording' "rc=$rc; $out"; fi
+for case in merged-fp8 fp8-base; do
+  v -- check "$M/$case"
+  if (( rc != 0 )) && has "quant_method 'fp8': block FP8 (a merge on the FP8 release, or the release itself), not converted yet" \
+    && has '[E_VARIANT]' && ! has 'codebook None' && ! has 'no quantization_config'; then
+    ok "check: block FP8 ($case) is refused as not converted yet, with no codebook error"
+  else no "check: $case" "rc=$rc; $out"; fi
+done
 expect_check 'codebook 3inst' refuse "codebook '3inst'" -- check "$M/inst3"
 expect_check 'an .out_scales tensor' refuse '*.out_scales tensor(s)' -- check "$M/outscales"
 expect_check 'a trellis without its codebook marker' refuse 'no .mcg or .mul1 marker tensor' -- check "$M/nomarker"
@@ -496,6 +515,14 @@ v DRY_RUN=1 -- convert "$M/fp8-base" "$tmp/out/g"
 if (( rc == 0 )) && has '[W_INPUT] block FP8' && has 'is this the base, not the merged output?'; then
   ok 'convert: the FP8 release itself (no merge report) is planned with a warning'
 else no 'convert: fp8 base' "rc=$rc; $out"; fi
+# Both signs are needed: a release that lists modules_to_not_convert itself, or a merge report beside an empty list,
+# still gets the warning.
+for case in fp8-base-listed fp8-merged-empty; do
+  v DRY_RUN=1 -- convert "$M/$case" "$tmp/out/g"
+  if (( rc == 0 )) && has '[W_INPUT] block FP8' && has 'is this the base, not the merged output?' && ! has '[I_INPUT] block FP8'; then
+    ok "convert: block FP8 with only one of the merge's two signs ($case) is planned with the warning"
+  else no "convert: $case" "rc=$rc; $out"; fi
+done
 est_bf16=$(python3 "$repo/scripts/variant.py" merged "$M/merged" | sed -n 's/^I\tN_EST_BYTES\t//p')
 est_fp8=$(python3 "$repo/scripts/variant.py" merged "$M/merged-fp8" | sed -n 's/^I\tN_EST_BYTES\t//p')
 if [[ -n "$est_bf16" && "$est_bf16" == "$est_fp8" ]]; then
