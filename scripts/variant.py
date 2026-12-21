@@ -7,7 +7,8 @@ only. It never reads the weights themselves, never writes a file and never touch
   recipe DIR           an exllamav3 per-tensor recipe (YAML on stdout) that gives every EXL3 tensor of DIR, a stock
                        checkpoint, the width it has there
   recipe-readme        the same from the README's description of the stock QUANT=2.5bpw checkpoint, when it is not on disk
-  merged DIR           lines as for check: is DIR a merged, unquantized checkpoint exllamav3's convert.py can take
+  merged DIR           lines as for check: is DIR a merged checkpoint exllamav3's convert.py can take (bf16, or the
+                       bf16 tensors a merge wrote beside the FP8 release's untouched ones)
   job WORK [--input IN --output OUT]
                        lines as for check: the interrupted convert.py job in WORK (its args.json), and the settings a
                        resume has to pass again (N_CODEBOOK, N_OUT_SCALES, N_DEVICES lines)
@@ -215,7 +216,8 @@ def check(a):
         add("W", "W_MODEL", f"architectures {archs}: GLM-5.3-Flash checkpoints name {ARCH}")
     q = quant_config(c)
     if not q:
-        add("E", "E_QUANT", "no quantization_config: an unquantized checkpoint (a merged bf16 GLM-5.3-Flash is ~640 GB); "
+        add("E", "E_QUANT", "no quantization_config: not converted yet (a merged GLM-5.3-Flash is ~640 GB in bf16; "
+            "merged into the FP8 release, its ~306 GiB plus a byte a weight for the tensors the adapter touched); "
             "convert it first (./scripts/variant.sh convert)")
         q = {}
     elif q.get("quant_method") != "exl3":
@@ -578,12 +580,25 @@ def merged(a):
     q = quant_config(c) or {}
     method = q.get("quant_method")
     if method == "exl3":
-        add("E", "E_INPUT", "already EXL3: convert.py takes an unquantized checkpoint (the merged bf16 one)")
+        add("E", "E_INPUT", "already EXL3: convert.py takes the merged checkpoint before conversion (bf16, or bf16 beside FP8)")
     elif method == "fp8":
-        add("W", "W_INPUT", "block FP8 (quantization_config fp8): exllamav3 dequantizes it as it loads "
-            "(modules/linear.py), but a merged LoRA is normally written in bf16: is this the base, not the merged output?")
+        # Periscope's lora merge on Z.AI's block-FP8 release copies the tensors the adapter does not touch as they are
+        # (FP8, with their weight_scale_inv), writes the merged ones in bf16 without a scale, lists those modules in
+        # modules_to_not_convert and leaves its report, periscope-merge.json, beside them. exllamav3 reads both kinds.
+        merged_fp8 = q.get("modules_to_not_convert") or []
+        if os.path.isfile(os.path.join(d, "periscope-merge.json")) and merged_fp8:
+            add("I", "I_INPUT", f"block FP8 with {len(merged_fp8)} module(s) in modules_to_not_convert and Periscope's "
+                "periscope-merge.json: a merge on the FP8 release (merged tensors bf16, the rest still FP8). exllamav3 "
+                "dequantizes FP8 weights with their weight_scale_inv as it loads them and reads the rest as plain "
+                "floats (modules/linear.py)")
+        else:
+            add("W", "W_INPUT", "block FP8 (quantization_config fp8) with no periscope-merge.json or no module in "
+                "modules_to_not_convert: exllamav3 dequantizes it as it loads (modules/linear.py), but a merge on the "
+                "FP8 release lists the modules it wrote in bf16 there: is this the base, not the merged output? (The "
+                "base on purpose, converted with the variant's settings as the like-for-like side of a comparison, is "
+                "fine.)")
     elif method:
-        add("E", "E_INPUT", f"quant_method {method!r}: convert.py takes an unquantized checkpoint")
+        add("E", "E_INPUT", f"quant_method {method!r}: convert.py takes a bf16 checkpoint, or block FP8 (modules/linear.py)")
     if not os.path.isfile(os.path.join(d, "tokenizer.json")):
         add("E", "E_INPUT", "no tokenizer.json (doc/convert.md: the input needs config.json, tokenizer.json and "
             "*.safetensors)")
@@ -606,6 +621,8 @@ def merged(a):
     dtypes, est = collections.Counter(), 0
     for name, (dt, shape, start, end) in tensors.items():
         dtypes[dt] += 1
+        if name.endswith(".weight_scale_inv"):
+            continue  # an FP8 weight's block scales: folded into the weight as convert.py reads it, not written out
         linear = name.endswith(".weight") and len(shape) == 2 and not any(
             x in name for x in ("embed_tokens", "norm", ".mlp.gate.weight", "model.visual."))
         if linear:
@@ -638,7 +655,7 @@ def job(a):
     if not isinstance(j, dict):
         add("E", "E_RESUME", f"{path} is not an exllamav3 job file (not a JSON object)")
         return lines
-    for key, mine, flag in (("in_dir", a.input, "MERGED_BF16_DIR"), ("out_dir", a.output, "OUT_DIR")):
+    for key, mine, flag in (("in_dir", a.input, "MERGED_DIR"), ("out_dir", a.output, "OUT_DIR")):
         saved = j.get(key)
         if not isinstance(saved, str) or not saved:
             add("E", "E_RESUME", f"args.json names no {key}: not a convert.py job")

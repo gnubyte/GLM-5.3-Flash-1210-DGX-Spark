@@ -27,14 +27,15 @@ STUB_PATH="$tmp/bin:$PATH"
 cat > "$tmp/plant.py" <<'PY'
 """plant.py KIND DIR [key=value ...]: a tiny GLM-5.3-Flash-shaped checkpoint. Tensors are header entries over zero
 bytes (the file is truncated to length, so large ones are sparse). Kinds: exl3 (converted, the stock's layout) and
-merged (unquantized bf16). Options change one thing each, for the bad cases."""
+merged (unquantized bf16; fp8=merged: Periscope's lora merge on the block-FP8 release, fp8=base: that release itself).
+Options change one thing each, for the bad cases."""
 import json, os, struct, sys
 
 kind, d = sys.argv[1], sys.argv[2]
 opt = dict(a.split("=", 1) for a in sys.argv[3:])
 template = os.environ["TEMPLATE"]
 os.makedirs(d, exist_ok=True)
-SIZE = {"I16": 2, "I32": 4, "F16": 2, "BF16": 2}
+SIZE = {"I16": 2, "I32": 4, "F16": 2, "BF16": 2, "F32": 4, "F8_E4M3": 1}
 
 
 def write(path, tensors):
@@ -82,6 +83,10 @@ tensors = list(plain)
 for key, k, n, cls in linears:
     if kind == "exl3":  # odd=1: one tensor at a width of its own (layer 1's o_proj at 5 bits, layer 0's at 6)
         tensors += exl3(key, k, n, 10 if opt.get("odd") == "1" and key.endswith("layers.1.self_attn.o_proj") else width[cls])
+    elif opt.get("fp8") and not (opt["fp8"] == "merged" and key.endswith("self_attn.o_proj")):
+        # block FP8 as Z.AI ships it: the weight and a 128 x 128 grid of float32 scales (lora merge copies these as
+        # they are; the o_proj ones are the tensors the adapter touched, written in bf16 without a scale)
+        tensors += [(key + ".weight", "F8_E4M3", [n, k]), (key + ".weight_scale_inv", "F32", [-(-n // 128), -(-k // 128)])]
     else:
         tensors.append((key + ".weight", "BF16", [n, k]))
         if opt.get("lora") == "1" and cls == "other":
@@ -100,6 +105,12 @@ cfg = {"architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm
 if kind == "exl3":
     cfg["quantization_config"] = {"quant_method": "exl3", "version": "1.7.5", "bits": float(opt.get("bits", 2.56)),
                                   "head_bits": 6, "codebook": opt.get("cb", "mul1"), "out_scales": "auto", "mtp_bits": 4}
+if opt.get("fp8"):
+    cfg["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
+                                  "weight_block_size": [128, 128]}
+if opt.get("fp8") == "merged":  # what lora merge writes: the merged modules listed, and its report beside them
+    cfg["quantization_config"]["modules_to_not_convert"] = [f"{L}.layers.{i}.self_attn.o_proj" for i in (0, 1)]
+    json.dump({"format": "periscope-lora-merge/1"}, open(os.path.join(d, "periscope-merge.json"), "w"))
 if opt.get("config") != "none":
     json.dump(cfg, open(os.path.join(d, "config.json"), "w"), indent=2)
 specials = ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>", "<think>", "</think>",
@@ -144,6 +155,8 @@ plant exl3 "$M/tight" big_gib=96.25
 plant merged "$M/lora" lora=1
 plant exl3 "$M/mixcb" expert_k2=4 mixcb=1
 plant merged "$M/nogen" generation=none
+plant merged "$M/merged-fp8" fp8=merged
+plant merged "$M/fp8-base" fp8=base
 
 # v [VAR=value]... -- ARGS: scripts/variant.sh in the copy, with only these in its environment. Output in $out, status
 # in $rc.
@@ -471,6 +484,23 @@ v DRY_RUN=1 -- convert "$M/nogen" "$tmp/out/f"
 if (( rc == 0 )) && has '[W_INPUT] no generation_config.json' && has 'from the base or stock checkpoint'; then
   ok 'convert: a merged checkpoint without generation_config.json is pointed out before converting'
 else no 'convert: no generation_config' "rc=$rc; $out"; fi
+# Merged into Z.AI's block-FP8 release (lora merge copies the untouched tensors as FP8): taken as it is, with no warning;
+# the release itself gets one. The output estimate counts the weights, not the FP8 scales convert.py folds into them.
+merged_fp8=$(cd "$M/merged-fp8" && pwd -P)
+v DRY_RUN=1 -- convert "$M/merged-fp8" "$tmp/out/g"
+if (( rc == 0 )) && has '[I_INPUT] block FP8 with 2 module(s) in modules_to_not_convert' && ! has '[W_INPUT] block FP8' \
+  && has "convert.py -i $merged_fp8 -o $tmp/out/g"; then
+  ok 'convert: a merge on the FP8 release (merged tensors bf16, the rest FP8) is planned with no warning'
+else no 'convert: merged fp8' "rc=$rc; $out"; fi
+v DRY_RUN=1 -- convert "$M/fp8-base" "$tmp/out/g"
+if (( rc == 0 )) && has '[W_INPUT] block FP8' && has 'is this the base, not the merged output?'; then
+  ok 'convert: the FP8 release itself (no merge report) is planned with a warning'
+else no 'convert: fp8 base' "rc=$rc; $out"; fi
+est_bf16=$(python3 "$repo/scripts/variant.py" merged "$M/merged" | sed -n 's/^I\tN_EST_BYTES\t//p')
+est_fp8=$(python3 "$repo/scripts/variant.py" merged "$M/merged-fp8" | sed -n 's/^I\tN_EST_BYTES\t//p')
+if [[ -n "$est_bf16" && "$est_bf16" == "$est_fp8" ]]; then
+  ok "convert: the output estimate is the same for the bf16 and the FP8 merge (scales not counted)"
+else no 'convert: fp8 estimate' "bf16=$est_bf16 fp8=$est_fp8"; fi
 v -- convert "$M/merged" "$tmp/out/d"
 if (( rc != 0 )) && has '[E_DEPENDENCY] exllamav3 is not set up' && has "git clone https://github.com/turboderp-org/exllamav3.git $tmp/data/exllamav3"; then
   ok 'convert: without exllamav3, the set-up commands are printed, not run'

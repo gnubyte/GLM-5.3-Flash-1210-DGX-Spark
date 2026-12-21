@@ -25,6 +25,15 @@
     `tokenizer_config.json`, `generation_config.json` or `chat_template.jinja`; `use` + `stock` give `scripts/local.sh`
     back byte for byte also without a final newline or with trailing blank lines. README step 7 now uses Periscope's
     `score` and `compare` (one model at a time), since `lora eval` needs both sides serving at once.
+  - Follow-up: Periscope's `lora eval` now compares one endpoint at a time, so the README scores the stock before the
+    switch (new step 6, `--save-base-report`) and the variant after it (step 8, `--against-report latest`; steps 7 and 9
+    are `use` and `stock`), the Godot bench likewise (`godot bench` twice, then `godot bench-compare`), and shows
+    `evaluate_adapter(..., between_sides=...)` running `variant.sh use` and `start.sh restart` in between. New "Merge
+    (step 3)": Periscope's `lora merge` keeps the tensors the adapter does not touch in FP8, so a merge on the FP8
+    release is ~306 GiB plus a byte a weight for the adapted tensors (at most ~323 GiB for attention-only), not
+    ~640 GB of bf16. `convert` takes such a merge (block FP8 with `modules_to_not_convert` and `periscope-merge.json`)
+    without a warning, still warns for the release itself, leaves FP8 scales out of its output estimate, and says
+    `MERGED_DIR` instead of `MERGED_BF16_DIR`.
 - **2026-12-16 (Spark Swapper's fork, `TP=1`)** -- Single-Spark stability after a box serving one agent went down hard
   after 15-35 minutes (no OOM-killer or thermal line, the old guard silent, ~4 GiB free at the `4.5 GiB` reserve). No
   change to `docker/` or `patches/engine/`: the image tag (`d9244d16f2dc` at the defaults) is unchanged, so no rebuild.

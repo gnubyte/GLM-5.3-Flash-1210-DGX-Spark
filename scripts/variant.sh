@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Serve your own GLM-5.3-Flash (your LoRA merged into the weights and requantized to EXL3) instead of the published
 # checkpoint, and go back to it. README "Your own variant (private LoRA)".
-# Usage: scripts/variant.sh check DIR | use DIR [NAME] | stock | status | recipe [STOCK_DIR] | convert MERGED_BF16_DIR OUT_DIR
+# Usage: scripts/variant.sh check DIR | use DIR [NAME] | stock | status | recipe [STOCK_DIR] | convert MERGED_DIR OUT_DIR
 #   check DIR       can the engine load DIR on one Spark? config.json, codebook, widths, size, tokenizer (read-only)
 #   use DIR [NAME]  serve DIR: MODEL_SOURCE=local, MODEL_DIR and SERVED_NAME=GLM-5.3-Flash-NAME in scripts/local.sh
 #   stock           serve the published checkpoint again (takes that block out of scripts/local.sh)
 #   status          what ./start.sh would serve, and where each of those settings comes from
 #   recipe [DIR]    the exllamav3 recipe that copies a stock EXL3 checkpoint's widths (YAML on stdout)
-#   convert IN OUT  exllamav3's convert.py from a merged bf16 checkpoint to EXL3, after the stock 2.5bpw recipe
+#   convert IN OUT  exllamav3's convert.py from a merged checkpoint (bf16, or bf16 + FP8) to EXL3, after the stock recipe
 # DRY_RUN=1 prints what would change or run and changes nothing (0 or 1 only). Nothing here downloads or uploads anything.
 set -euo pipefail
 # Your environment as it came, for the checks that rerun config.sh the way ./start.sh will: config.sh exports what it
@@ -48,7 +48,7 @@ EXL3_EXTRA_ARGS="${EXL3_EXTRA_ARGS:-}"           # more convert.py flags, word-s
 [[ "$VARIANT_FORCE" =~ ^[01]$ ]] || fail E_CONFIG 'VARIANT_FORCE must be 0 or 1.'
 
 usage() {
-  fail E_CONFIG 'Usage: ./scripts/variant.sh check DIR | use DIR [NAME] | stock | status | recipe [STOCK_DIR] | convert MERGED_BF16_DIR OUT_DIR (README "Your own variant (private LoRA)").'
+  fail E_CONFIG 'Usage: ./scripts/variant.sh check DIR | use DIR [NAME] | stock | status | recipe [STOCK_DIR] | convert MERGED_DIR OUT_DIR (README "Your own variant (private LoRA)").'
 }
 in_env() { [[ "$ORIG_KEYS" == *" $1 "* ]]; }
 indent() { sed 's/^/    /'; }
@@ -458,7 +458,7 @@ cmd_convert() {
   out=$(realpath -m -- "$out")
   work=$(realpath -m -- "${EXL3_WORK_DIR:-${out%/}-work}")
   [[ "$out" != "$in" && "$out" != "$in"/* && "$in" != "$out"/* ]] \
-    || fail E_VARIANT "OUT_DIR must lie outside MERGED_BF16_DIR and not hold it: convert.py overwrites OUT_DIR."
+    || fail E_VARIANT "OUT_DIR must lie outside MERGED_DIR and not hold it: convert.py overwrites OUT_DIR."
   [[ "$work" != "$in" && "$work" != "$in"/* && "$in" != "$work"/* && "$work" != "$out" && "$work" != "$out"/* && "$out" != "$work"/* ]] \
     || fail E_VARIANT "The work dir ($work) must lie apart from the input and the output (EXL3_WORK_DIR)."
   for protected in "$VARIANT_STOCK_DIR" "$MODEL_DIR" "$DATA_DIR/model"; do
@@ -474,7 +474,7 @@ cmd_convert() {
     [[ -f "$work/args.json" ]] || fail E_VARIANT "EXL3_RESUME=1, but $work holds no exllamav3 job (args.json) to resume."
   fi
 
-  log "Convert $in (merged, unquantized) to EXL3 in $out with exllamav3's convert.py; work dir $work."
+  log "Convert $in (merged, not yet EXL3) to EXL3 in $out with exllamav3's convert.py; work dir $work."
   report=$(python3 "$REPO_ROOT/scripts/variant.py" merged "$in") || fail E_VARIANT "Cannot read $in (scripts/variant.py failed)."
   while IFS=$'\t' read -r kind code text; do
     [[ "$code" != N_EST_BYTES ]] || { est=$text; continue; }

@@ -190,24 +190,33 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 
 TensorFold serves whole checkpoints: it neither loads LoRA adapters nor trains. A GLM-5.3-Flash of your own therefore reaches this Spark as a checkpoint: your LoRA merged into the weights, requantized to EXL3 the way the stock `2.5bpw` one is, and served with `MODEL_SOURCE=local`. [scripts/variant.sh](scripts/variant.sh) does the last steps (convert, check, switch) and switches back.
 
-**Why the training happens elsewhere.** GLM-5.3-Flash is a 320B-total / 18B-active MoE. Unsloth's documentation says bitsandbytes 4-bit QLoRA is not supported for MoE models (not re-read for this section), so the LoRA is a 16-bit one: about 640 GB of bf16 weights before activations and optimizer state. That means a rented multi-GPU box (8x H200/B200 class), never one 128 GB Spark. Z.AI's release (`zai-org/GLM-5.3-Flash`, config.sh `FP8=1`) is block FP8 (~306 GiB): the bf16 base you train on is that release dequantized, on the rented box.
+**Why the training happens elsewhere.** GLM-5.3-Flash is a 320B-total / 18B-active MoE. Unsloth's documentation says bitsandbytes 4-bit QLoRA is not supported for MoE models (not re-read for this section), so the LoRA is a 16-bit one: about 640 GB of bf16 weights before activations and optimizer state. That means a rented multi-GPU box (8x H200/B200 class), never one 128 GB Spark. Z.AI's release (`zai-org/GLM-5.3-Flash`, config.sh `FP8=1`) is block FP8 (~306 GiB): the bf16 base you train on is that release dequantized, on the rented box. The merge needs no bf16 copy: Periscope's `lora merge` reads the FP8 release as it is (step 3).
 
 | Step | Where | How | Status |
 | :--- | :--- | :--- | :--- |
 | 1. Training data and recipe | your machine | `python -m periscope.packs lora recipe --model glm --route cloud --packs a,b --out DIR` | Periscope's side (its README) |
-| 2. Train a 16-bit LoRA | rented multi-GPU box | the recipe folder's training script | not run here |
-| 3. Merge it, shard by shard | the rented box, or the Spark | `python -m periscope.packs lora merge --base-hf BF16_DIR --adapter ADAPTER_DIR --out MERGED_DIR --dtype bf16` | low memory (one shard at a time); ~640 GB of disk in and as much out |
+| 2. Train a 16-bit LoRA | rented multi-GPU box | the recipe folder's training script; Periscope's `lora cloud plan RECIPE --provider ssh` (or `hf-jobs`), `lora cloud submit` and `lora cloud fetch JOB` can start it and bring the adapter back (Periscope's docs/cloud-training.md) | not run here |
+| 3. Merge it, shard by shard | the rented box, or the Spark | `python -m periscope.packs lora merge --base-hf BASE_DIR --adapter ADAPTER_DIR --out MERGED_DIR --dtype bf16`, `BASE_DIR` being the checkpoint the adapter was trained on: the FP8 release as downloaded, or a bf16 copy | low memory (one shard at a time). From the FP8 release: ~306 GiB in and about as much out (below); from a bf16 copy, ~640 GB each |
 | 4. Convert to EXL3 | wherever `MERGED_DIR` is, on a CUDA GPU | `DRY_RUN=1 ./scripts/variant.sh convert MERGED_DIR OUT_DIR`, then the same without `DRY_RUN` | flags from exllamav3's docs and source; never run here |
 | 5. Check it | the Spark | `./scripts/variant.sh check OUT_DIR` | tested here on planted checkpoints |
-| 6. Serve it | the Spark | `./scripts/variant.sh use OUT_DIR mine`, then `./start.sh restart` | the switch is tested here; the load on a GB10 is to check on the Spark |
-| 7. Compare with the stock | anywhere | Periscope's `score` per pack, once while the stock serves and once while the variant does, then `compare` (below) | Periscope's side; `lora eval` cannot do this on one Spark yet |
-| 8. Back to the stock | the Spark | `./scripts/variant.sh stock`, then `./start.sh restart` | tested here |
+| 6. Score the stock, while it still serves | any machine that reaches the Spark | `python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash --kind tensorfold --packs a,b --save-base-report` (below) | Periscope's side; not run against a GLM-5.3-Flash server here |
+| 7. Serve the variant | the Spark | `./scripts/variant.sh use OUT_DIR mine`, then `./start.sh restart` | the switch is tested here; the load on a GB10 is to check on the Spark |
+| 8. Compare it with the stock's report | where step 6 ran | `python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash-mine --kind tensorfold --against-report latest` | Periscope's side; not run against a GLM-5.3-Flash server here |
+| 9. Back to the stock | the Spark | `./scripts/variant.sh stock`, then `./start.sh restart` | tested here |
 
 `./scripts/variant.sh status` says what `./start.sh` would serve and where each setting comes from. `DRY_RUN=1` before any subcommand prints what it would change or run and changes nothing; as for `./start.sh`, `DRY_RUN` (and `VARIANT_FORCE`) must be `0` or `1`, and any other value (`true`, `yes`) is refused before anything is read, written or run. Nothing in `variant.sh` downloads or uploads anything.
 
+### Merge (step 3)
+
+Periscope's `lora merge` takes Z.AI's block-FP8 release as it is (read in Periscope's `lora_merge.py` on 2026-12-21). Tensors the adapter does not touch are copied byte for byte, still FP8 with their `weight_scale_inv`. Each tensor it does touch is dequantized with its 128 x 128 block scales, given the LoRA delta and written in bf16 (`--dtype`) without a scale, and `config.json`'s `quantization_config.modules_to_not_convert` lists those modules. A merged tensor never goes back to FP8: e4m3 rounds in steps of about 6%, more than a typical LoRA delta.
+
+So `MERGED_DIR` is not ~640 GB of bf16 but the release's ~306 GiB plus one byte a weight for the tensors the adapter touched (FP8 to bf16). Periscope's GLM recipe trains the attention projections only, and its merge refuses routed-expert LoRAs; attention is part of the 18B active parameters, so the merged copy is at most ~17 GiB larger than the release: about 306-323 GiB (reasoned from the parameter counts, not measured). With the release beside it, that is ~612-630 GiB of disk for step 3. A merge into a bf16 copy writes ~640 GB.
+
+exllamav3's `convert.py` reads both kinds: a weight with a `weight_scale_inv` beside it is dequantized as it loads, one without is read as plain floats (`modules/linear.py`, read at the pinned commit below). `variant.sh convert` recognizes such a merge (block FP8, modules listed in `modules_to_not_convert`, and Periscope's `periscope-merge.json` beside them) and warns about a block-FP8 folder without them, which is usually the release itself. `periscope-merge.json` also says, per merged tensor, how much of the delta survived rounding to bf16 (`retained`); merge again with `--dtype fp32` when a lot of it rounded away (only those tensors get bigger).
+
 ### Convert (step 4)
 
-`./scripts/variant.sh convert MERGED_DIR OUT_DIR` checks that `MERGED_DIR` is a merged, unquantized GLM-5.3-Flash checkpoint (`config.json` with `Glm5NextForConditionalGeneration`, `tokenizer.json`, `*.safetensors`, no LoRA tensors left, not already EXL3), warns when it lacks `tokenizer_config.json`, `generation_config.json` or `chat_template.jinja` (`convert.py` copies the input's non-tensor files into `OUT_DIR` and nothing else, so copy them in from the base or stock checkpoint first), writes an exllamav3 per-tensor recipe to `.state/variant/recipe-<OUT_DIR name>.yaml` and runs exllamav3's `convert.py`. The recipe copies the stock checkpoint's widths tensor by tensor (read from its safetensors headers) when the stock is on disk (`VARIANT_STOCK_DIR`, default `$DATA_DIR/model` once `./start.sh` downloaded it); `./scripts/variant.sh recipe` prints it. Without the stock it follows this README's description: routed experts 2.5 bpw, everything else 6 bpw. (Periscope's `lora exl3-command --merged DIR --out DIR` prints a command for this step too; `variant.sh convert` is the one that copies the stock's widths and checks the result.)
+`./scripts/variant.sh convert MERGED_DIR OUT_DIR` checks that `MERGED_DIR` is a merged GLM-5.3-Flash checkpoint not yet converted (`config.json` with `Glm5NextForConditionalGeneration`, `tokenizer.json`, `*.safetensors`, no LoRA tensors left, not already EXL3; bf16, or a merge on the FP8 release as in step 3), warns when it lacks `tokenizer_config.json`, `generation_config.json` or `chat_template.jinja` (`convert.py` copies the input's non-tensor files into `OUT_DIR` and nothing else, so copy them in from the base or stock checkpoint first), writes an exllamav3 per-tensor recipe to `.state/variant/recipe-<OUT_DIR name>.yaml` and runs exllamav3's `convert.py`. The recipe copies the stock checkpoint's widths tensor by tensor (read from its safetensors headers) when the stock is on disk (`VARIANT_STOCK_DIR`, default `$DATA_DIR/model` once `./start.sh` downloaded it); `./scripts/variant.sh recipe` prints it. Without the stock it follows this README's description: routed experts 2.5 bpw, everything else 6 bpw. (Periscope's `lora exl3-command --merged DIR --out DIR` prints a command for this step too; `variant.sh convert` is the one that copies the stock's widths and checks the result.)
 
 The command, as `DRY_RUN=1` prints it with the stock on disk:
 
@@ -230,7 +239,7 @@ $EXL3_PYTHON $EXL3_DIR/convert.py -i MERGED_DIR -o OUT_DIR -w OUT_DIR-work -rcp 
 
 If `convert.py` stops with `Recipe is missing bitrates for ...`, exllamav3 quantizes tensors the stock keeps unquantized: add those key groups to a copy of the recipe (`16` keeps a tensor unquantized) and pass it as `EXL3_RECIPE=/path/recipe.yaml`.
 
-**Where to run it.** The rented box is the natural place: the merged bf16 copy is already there, exllamav3 publishes x86_64 CUDA wheels, and `EXL3_DEVICES` spreads the work over its GPUs; then copy only `OUT_DIR` (about the stock's ~95 GiB) to the Spark. The stock checkpoint is normally not on the rented box, and without it `convert` falls back to the README recipe (every non-expert tensor at 6 bits, head 6, MTP 4: unconfirmed). Take the stock's widths with you instead: on the Spark, where the stock is, run `./scripts/variant.sh recipe > recipe-stock.yaml`, copy that file to the box and convert there with `EXL3_RECIPE=recipe-stock.yaml ./scripts/variant.sh convert MERGED_DIR OUT_DIR`. The copied recipe keeps its `# variant.sh:` line, so the head, MTP, vision and output-scale settings follow the stock too (tested here with planted checkpoints). On the Spark itself (aarch64, CUDA 13, `sm_121`), the torch wheel and exllamav3's CUDA extension (built at first import, needs `nvcc`) are **to check on the Spark**, and `MERGED_DIR` (~640 GB) has to be on its disk.
+**Where to run it.** The rented box is the natural place: the merged copy is already there, exllamav3 publishes x86_64 CUDA wheels, and `EXL3_DEVICES` spreads the work over its GPUs; then copy only `OUT_DIR` (about the stock's ~95 GiB) to the Spark. The stock checkpoint is normally not on the rented box, and without it `convert` falls back to the README recipe (every non-expert tensor at 6 bits, head 6, MTP 4: unconfirmed). Take the stock's widths with you instead: on the Spark, where the stock is, run `./scripts/variant.sh recipe > recipe-stock.yaml`, copy that file to the box and convert there with `EXL3_RECIPE=recipe-stock.yaml ./scripts/variant.sh convert MERGED_DIR OUT_DIR`. The copied recipe keeps its `# variant.sh:` line, so the head, MTP, vision and output-scale settings follow the stock too (tested here with planted checkpoints). On the Spark itself (aarch64, CUDA 13, `sm_121`), the torch wheel and exllamav3's CUDA extension (built at first import, needs `nvcc`) are **to check on the Spark**, and `MERGED_DIR` (~306-323 GiB from the FP8 release, ~640 GB in bf16) has to be on its disk.
 
 **Set-up** (once, by hand; `variant.sh` prints these when exllamav3 is missing and never runs them; exllamav3's README, "Option 4 - With pip", with `cu130` chosen here for CUDA 13):
 
@@ -269,7 +278,7 @@ python3 -m venv ~/.cache/glm53-single-spark/exllamav3-venv
 
 It warns, without guessing which is right, when non-expert linears are not 5/6-bit `mul1` (patch 0057 loads those natively; others are dequantized to bf16: more memory, slower prompts), routed experts are at widths the GB10 kernels here were not written for (2, 2.5 and 4 bpw are), the vision tower is EXL3, the tokenizer lacks a special token the served template writes or differs from the stock's, or `chat_template.jinja` differs from the stock checkpoint's: with `VISION=1` `start.sh` serves [templates/glm-5.3-flash-vision.jinja](templates/glm-5.3-flash-vision.jinja) (the stock's own template with a media branch), so a LoRA trained with a template of its own needs `CHAT_TEMPLATE=/absolute/path`. Passing `check` means the files are what the engine reads; only the first `./start.sh` loads them on the GPU.
 
-### Use, stock and status (steps 6 and 8)
+### Use, stock and status (steps 7 and 9)
 
 `./scripts/variant.sh use OUT_DIR mine` runs `check` (and refuses on failure, unless `VARIANT_FORCE=1`), then writes this block at the end of `scripts/local.sh`:
 
@@ -287,36 +296,68 @@ SERVED_NAME=GLM-5.3-Flash-mine
 - `MODEL_DIR` is in the context-fit key, so `CONTEXT=auto` probes the variant's window once. At `TP=2` the worker reads `WORKER_MODEL_DIR` (default: the same path): the variant has to be there too (untested).
 - `stock` takes the block out (and `scripts/local.sh` with it when nothing else is left); `./start.sh restart` downloads the published checkpoint first if it is not on disk.
 
-### Compare the variant with the stock (step 7)
+### Compare the variant with the stock (steps 6 and 8)
 
-One Spark holds one ~100 GiB checkpoint, so the stock and the variant take turns, and Periscope's `lora eval` does not fit that yet: it compares two endpoints serving at the same time (`--adapter-url`/`--adapter-model`) or a llama.cpp server whose adapter it turns on and off (`--toggle-lora`), and one Spark running TensorFold offers neither: it serves one checkpoint at a time and loads no adapter. A `lora eval` mode that compares a variant with a saved report of the stock does not exist yet (to be added in Periscope). Until then, Periscope's `score` and `compare` commands do the same for each pack, one model at a time (read in Periscope's CLI on 2026-12-21; `python -m periscope.packs score --help` in your version):
+One Spark holds one ~100 GiB checkpoint, so the stock and the variant take turns. Periscope's `lora eval` handles that with a saved base report (read in Periscope's `adapter_eval.py` and CLI on 2026-12-21; `python -m periscope.packs lora eval --help` in your version): `--save-base-report` scores the stock model alone while it serves and saves the result; after the switch, `--against-report` scores the variant alone and pairs its answers with the report's, item by item. The verdict is the one two live endpoints get, KEEP or DON'T KEEP with the reasons: the packs' held-out tests closed-book and with retrieval, the controls the adapter must not break, a regression set, and the Godot suite when a Godot 4 is on the machine running Periscope (without one it is skipped and the report says so).
 
 ```sh
-# 1. While the stock serves: a scorecard per pack (saved in the pack; note its id, or use "previous" below)
-python -m periscope.packs score PACK --target-url http://<spark>:8888/v1 --model GLM-5.3-Flash --kind tensorfold
-# 2. On the Spark: switch to the variant
+# Step 6, while the stock serves (before ./scripts/variant.sh use): score it once and save it
+python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash --kind tensorfold \
+  --packs a,b --recipe-dir RECIPE --n 3 --save-base-report
+# Step 7, on the Spark: switch (./start.sh returns once the variant answers)
 ./scripts/variant.sh use OUT_DIR mine && ./start.sh restart
-# 3. The same questions against the variant; --base (the stock's scorecard id from step 1, or "latest" while it is
-#    the newest) makes the stock's answers the reference for the questions that must not change
-python -m periscope.packs score PACK --target-url http://<spark>:8888/v1 --model GLM-5.3-Flash-mine --kind tensorfold --base STOCK_SCORECARD
-# 4. What changed: per condition, and the questions that flipped either way
-python -m periscope.packs compare PACK previous latest
+# Step 8: the variant, asked exactly what the report asked (its packs, conditions and Godot settings), then compared
+python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash-mine --kind tensorfold \
+  --recipe-dir RECIPE --against-report latest
 ```
 
-Add `--target-key-env TENSORFOLD_API_KEY` to both `score` runs when the server has a key. `lora eval --godot` (the Godot bench) also needs both sides at once, so it is not available on one Spark either. Nothing of step 7 was run against a GLM-5.3-Flash server here.
+- `--against-report` takes the report's path, its id (printed when it is saved) or `latest`: the newest base report in `--recipe-dir`, else `--out-dir`, else Periscope's `lora-evals` folder. It is refused before any request when the packs' prompts or held-out sets, the regression set or the Godot tasks would be asked differently from the report; after changing a pack, save a new stock report (step 9, then step 6 again).
+- `--recipe-dir` (the folder `lora recipe` made, or its slug) takes the held-out set from the training export and saves both reports beside its `recipe.json`. A GLM recipe's README prints these two commands as `python -m periscope.packs.adapter_eval ...`, which takes the same options.
+- Add `--api-key-env TENSORFOLD_API_KEY` to both when the server has a key: the key is read from that variable and never written down.
+- What the difference measures: the stock checkpoint was quantized by someone else (Mia-AiLab's EXL3, maybe with another exllamav3 version and other settings), so against it the difference is your adapter **and** two quantizations. For the adapter alone, convert the unmerged FP8 release with the same settings (`./scripts/variant.sh convert BASE_DIR BASE_OUT`; the block-FP8 warning is expected there), serve that for step 6 (`./scripts/variant.sh use BASE_OUT base`, then `--model GLM-5.3-Flash-base`) and go on with step 7. That is a second conversion.
+
+From Python, one call does steps 6 to 8: `evaluate_adapter` calls `between_sides` after the stock side and before the variant side, on the same URL. Run on the Spark (from another machine, wrap the command in `ssh`):
+
+```python
+import subprocess
+from periscope.packs import adapter_eval as ae
+
+URL = "http://<spark>:8888/v1"
+swap = lambda: subprocess.run("./scripts/variant.sh use OUT_DIR mine && ./start.sh restart", shell=True,
+                              cwd="/path/to/glm-5.3-flash-1210-dgx-spark", check=True)
+res = ae.evaluate_adapter(["a", "b"], base=ae.TargetSpec(URL, "GLM-5.3-Flash", kind="tensorfold"),
+                          adapter=ae.TargetSpec(URL, "GLM-5.3-Flash-mine", kind="tensorfold"),
+                          between_sides=swap, recipe_dir="RECIPE")
+print(ae.summary_text(res))
+```
+
+The report records that `between_sides` ran but cannot tell whether the swap happened; when every answer came out the same on both sides it says so.
+
+**The Godot bench alone** (the Godot suite only, no verdict): `godot bench` scores one model at a time and saves its report, so it takes turns the same way:
+
+```sh
+python -m periscope.packs godot bench --target-url http://<spark>:8888/v1 --model GLM-5.3-Flash --kind tensorfold --n 3
+./scripts/variant.sh use OUT_DIR mine && ./start.sh restart
+python -m periscope.packs godot bench --target-url http://<spark>:8888/v1 --model GLM-5.3-Flash-mine --kind tensorfold --n 3
+python -m periscope.packs godot bench-list                         # the two report names, newest first
+python -m periscope.packs godot bench-compare STOCK_REPORT.json VARIANT_REPORT.json
+```
+
+Each try's seed comes from the task, the condition and the try number, so both runs ask the same questions with the same seeds; `bench-compare` gives per task and condition the pass rates before and after and notes settings that differ (Godot version, `--n`, rules, packs, temperature). Add `--api-key-env TENSORFOLD_API_KEY` to both `bench` runs when the server has a key. Periscope's `score` and `compare` still give per-pack deltas one model at a time, without the verdict. Nothing of steps 6 and 8 was run against a GLM-5.3-Flash server here.
 
 ### Private data
 
-Packs built from personal copies (books) are for your private training only. The exported training data, the adapter, the merged checkpoint and the EXL3 one all carry that content: keep them on machines you control (a rented box only while you hold it, and wipe it after), and never push them to a model hub or share the variant's endpoint.
+Packs built from personal copies (books) are for your private training only. The exported training data, the adapter, the merged checkpoint and the EXL3 one all carry that content: keep them on machines you control (a rented box only while you hold it, and wipe it after), and never push them to a model hub or share the variant's endpoint. On Periscope's side: `lora cloud submit` uploads nothing without consent that names the provider, and data with book text needs a second opt-in; `lora eval` sends test questions from such packs only to servers on your machines or network unless you add `--allow-hosted`; and its reports (the saved stock report included) are marked private when a pack holds personal copies.
 
 ### Limits
 
-- Nothing here was run on a Spark, on GLM-5.3-Flash weights or with a real conversion. [scripts/tests/variant.sh](scripts/tests/variant.sh) runs `check`, `use`, `stock`, `status`, `recipe` and `convert` on planted checkpoints (headers over zero bytes; sparse files stand in for the large ones) and a stand-in `convert.py`. The one piece of exllamav3 that was run is its `prepare()` (argument parsing and the job file), on CPU, to check what a resume keeps.
-- The stock checkpoint may have been made with another tool or exllamav3 version than the pinned one: `check` finds format-level differences; whether TensorFold's GB10 kernels serve exllamav3 1.7.5's output as they serve the stock is **to check on the Spark** (start it, then compare in step 7).
+- Nothing here was run on a Spark, on GLM-5.3-Flash weights or with a real conversion. [scripts/tests/variant.sh](scripts/tests/variant.sh) runs `check`, `use`, `stock`, `status`, `recipe` and `convert` on planted checkpoints (headers over zero bytes; sparse files stand in for the large ones; a bf16 merge, a merge on the FP8 release and the release itself) and a stand-in `convert.py`. The one piece of exllamav3 that was run is its `prepare()` (argument parsing and the job file), on CPU, to check what a resume keeps.
+- The stock checkpoint may have been made with another tool or exllamav3 version than the pinned one: `check` finds format-level differences; whether TensorFold's GB10 kernels serve exllamav3 1.7.5's output as they serve the stock is **to check on the Spark** (start it, then compare in step 8).
 - Without the stock on disk, the 5-vs-6-bit split, the vision tower's and the MTP layers' widths are this README's reading, not the stock's.
 - The memory estimate comes from the README's measured stock figures, not from a measurement of your checkpoint.
 - Conversion time, and building exllamav3 on aarch64 with CUDA 13, are unmeasured.
-- A LoRA on the routed experts is requantized to 2.5 bpw with them, so small expert deltas may not survive; attention, dense and shared-expert targets stay at 5/6 bits. That is reasoning, not a measurement.
+- Periscope's recipe trains attention only and its merge refuses routed-expert LoRAs, so the merged tensors are requantized at the stock's 5/6 bits. A LoRA of your own on the routed experts, merged another way, would be requantized to 2.5 bpw with them, and small expert deltas may not survive. That is reasoning, not a measurement.
+- The merged copy's size from the FP8 release (~306-323 GiB) is reasoned from the parameter counts, not measured on the real checkpoint.
 
 ## Logs & Troubleshooting
 
