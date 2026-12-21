@@ -8,7 +8,7 @@
 #   status          what ./start.sh would serve, and where each of those settings comes from
 #   recipe [DIR]    the exllamav3 recipe that copies a stock EXL3 checkpoint's widths (YAML on stdout)
 #   convert IN OUT  exllamav3's convert.py from a merged bf16 checkpoint to EXL3, after the stock 2.5bpw recipe
-# DRY_RUN=1 prints what would change or run and changes nothing. Nothing here downloads or uploads anything.
+# DRY_RUN=1 prints what would change or run and changes nothing (0 or 1 only). Nothing here downloads or uploads anything.
 set -euo pipefail
 # Your environment as it came, for the checks that rerun config.sh the way ./start.sh will: config.sh exports what it
 # reads from .env, which would afterwards pass for settings you exported yourself.
@@ -42,6 +42,10 @@ EXL3_MTP_BITS="${EXL3_MTP_BITS:-}"
 EXL3_VISION_BITS="${EXL3_VISION_BITS:-}"
 EXL3_RESUME="${EXL3_RESUME:-0}"                  # 1: resume the interrupted job in the work dir (convert.py -w WORK -r)
 EXL3_EXTRA_ARGS="${EXL3_EXTRA_ARGS:-}"           # more convert.py flags, word-split
+# Refused up front, as start.sh's validate_config refuses them: a DRY_RUN of true or yes is not 1, so every subcommand
+# below would otherwise act for real (write scripts/local.sh, start convert.py).
+[[ "$DRY_RUN" =~ ^[01]$ ]] || fail E_CONFIG 'DRY_RUN must be 0 or 1.'
+[[ "$VARIANT_FORCE" =~ ^[01]$ ]] || fail E_CONFIG 'VARIANT_FORCE must be 0 or 1.'
 
 usage() {
   fail E_CONFIG 'Usage: ./scripts/variant.sh check DIR | use DIR [NAME] | stock | status | recipe [STOCK_DIR] | convert MERGED_BF16_DIR OUT_DIR (README "Your own variant (private LoRA)").'
@@ -91,16 +95,46 @@ block_state() {
     $0 == e { if (!inb) bad = 1; inb = 0 }
     END { print (bad || inb) ? "broken" : (n ? "ok" : "none") }' "$LOCAL_SH"
 }
-# scripts/local.sh without the block, and without the one blank line written before it: the rest exactly as it was.
+# read_local VAR: scripts/local.sh byte for byte into VAR, its final newlines included (a bare $(cat) drops them).
+read_local() {
+  local s=''
+  [[ ! -f "$LOCAL_SH" ]] || s=$(cat -- "$LOCAL_SH"; printf x)
+  printf -v "$1" '%s' "${s%x}"
+}
+# strip_text TEXT VAR: TEXT (a scripts/local.sh) without the variant block into VAR, and the rest byte for byte as it
+# was before `use` wrote the block. `use` writes "\n" + block + "\n" after the file's last byte: a blank line before the
+# block when the file ended in a newline, none when it did not. So the one blank line before a block comes out with it,
+# and a block that ends the file with no blank line before it takes the newline `use` added to the line before.
+strip_text() {
+  local text=$1 eol=1 line inb=0 seen=0 bare=0 after=0 out='' i
+  local -a lines=() keep=()
+  if [[ -n "$text" ]]; then
+    [[ "$text" == *$'\n' ]] || eol=0
+    mapfile -t lines <<< "${text%$'\n'}"
+  fi
+  for line in "${lines[@]}"; do
+    if (( inb )); then [[ "$line" != "$BLOCK_END" ]] || inb=0; continue; fi
+    if [[ "$line" == "$BLOCK_BEGIN" ]]; then
+      inb=1; seen=1; after=0; bare=0
+      if (( ${#keep[@]} )); then
+        if [[ -z "${keep[-1]}" ]]; then unset 'keep[-1]'; else bare=1; fi
+      fi
+      continue
+    fi
+    keep+=("$line"); after=1
+  done
+  # The last block ended the file: the newline after the line before it is the one `use` put there, or its own.
+  if (( seen && ! after )); then if (( bare )); then eol=0; else eol=1; fi; fi
+  for i in "${!keep[@]}"; do out+="${keep[i]}"; (( i == ${#keep[@]} - 1 )) || out+=$'\n'; done
+  (( ${#keep[@]} == 0 || ! eol )) || out+=$'\n'
+  printf -v "$2" '%s' "$out"
+}
+# strip_block: scripts/local.sh without the block, as strip_text gives it, on stdout.
 strip_block() {
-  [[ -f "$LOCAL_SH" ]] || return 0
-  awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
-    $0 == b { inb = 1; held = 0; next }
-    inb { if ($0 == e) inb = 0; next }
-    { if (held) print ""; held = 0 }
-    $0 == "" { held = 1; next }
-    { print }
-    END { if (held) print "" }' "$LOCAL_SH"
+  local text stripped
+  read_local text
+  strip_text "$text" stripped
+  printf '%s' "$stripped"
 }
 # Line numbers (outside the block) of scripts/local.sh that assign NAME.
 other_lines() {
@@ -123,13 +157,13 @@ backup_local() {
   chmod 600 -- "$dest"
   printf '%s\n' "$dest"
 }
-# Writes CONTENT (no final newline) as scripts/local.sh, keeping its mode (600 when new); empty CONTENT removes the file.
+# Writes CONTENT byte for byte as scripts/local.sh, keeping its mode (600 when new); empty CONTENT removes the file.
 write_local() {
   local content=$1 tmp mode=600
   [[ ! -f "$LOCAL_SH" ]] || mode=$(stat -c %a -- "$LOCAL_SH")
   if [[ -z "$content" ]]; then rm -f -- "$LOCAL_SH"; return 0; fi
   tmp=$(mktemp "$LOCAL_SH.XXXXXX")
-  printf '%s\n' "$content" > "$tmp"
+  printf '%s' "$content" > "$tmp"
   chmod "$mode" -- "$tmp"
   mv -f -- "$tmp" "$LOCAL_SH"
 }
@@ -253,9 +287,10 @@ cmd_use() {
   [[ "$(block_state)" != broken ]] \
     || fail E_VARIANT "$LOCAL_SH has a variant.sh block without its end line (or one inside another): fix it by hand."
   block=$(render_block "$dir" "$served")
-  cur=''; [[ ! -f "$LOCAL_SH" ]] || cur=$(cat -- "$LOCAL_SH")
-  new=$(strip_block)
-  new="${new:+$new$'\n\n'}$block"
+  read_local cur
+  strip_text "$cur" new
+  # After the file's last byte: a newline, the block and its own final newline (strip_text undoes exactly this).
+  new="${new:+$new$'\n'}$block"$'\n'
   if [[ "$new" == "$cur" ]]; then
     log "[I_VARIANT] scripts/local.sh already serves this variant: nothing to change."
   elif [[ "$DRY_RUN" == 1 ]]; then
@@ -279,14 +314,15 @@ cmd_use() {
 }
 
 cmd_stock() {
-  local new backup vals
+  local cur new backup vals
   [[ "${GLM_NO_LOCAL:-0}" != 1 ]] \
     || fail E_VARIANT 'GLM_NO_LOCAL=1 is set: config.sh then ignores scripts/local.sh. Unset it.'
   case "$(block_state)" in
     broken) fail E_VARIANT "$LOCAL_SH has a variant.sh block without its end line (or one inside another): fix it by hand." ;;
     none) log "[I_VARIANT] scripts/local.sh holds no variant block: nothing to take out." ;;
     ok)
-      new=$(strip_block)
+      read_local cur
+      strip_text "$cur" new
       if [[ "$DRY_RUN" == 1 ]]; then
         log "Would copy scripts/local.sh to $VARIANT_STATE/local.sh.<UTC time> and take out (DRY_RUN=1: nothing written):"
         awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '$0 == b { on = 1 } on { print } $0 == e { on = 0 }' "$LOCAL_SH" | indent
@@ -369,7 +405,8 @@ convert_notes() {
   log '  -rcp  per-tensor widths (doc/convert.md): the stock checkpoint'"'"'s own when it is on disk; else routed experts'
   log '        2.5 and the rest 6, since which tensors the stock keeps at 5 bits and which at 6 is not published (UNCONFIRMED).'
   log '  -cb   mul1, convert.py'"'"'s default: the stock checkpoint is mul1 (README) and the engine reads mcg or mul1 (patch 0055).'
-  log '  -hb   lm_head bits: convert.py'"'"'s default 6 (the README: 5/6-bit lm_head), or the stock'"'"'s.'
+  log '  -hb   lm_head bits: the stock'"'"'s, or EXL3_RECIPE'"'"'s own head_bits, else convert.py'"'"'s default 6 (the README:'
+  log '        5/6-bit lm_head).'
   log '  -vb   16 keeps the vision tower bf16. convert.py would make GLM'"'"'s tower 6-bit by default (architecture/glm4v.py);'
   log '        whether the engine serves an EXL3 tower was not checked (UNCONFIRMED), so 16 unless the stock'"'"'s is EXL3.'
   log '  -mb   MTP layers: convert.py'"'"'s default 4, or the stock'"'"'s (they serve only with DRAFTER=mtp).'
@@ -379,7 +416,8 @@ convert_notes() {
   log '  If convert.py stops with "Recipe is missing bitrates for ...", exllamav3 quantizes tensors the stock keeps'
   log '  unquantized: add those key groups to a copy of the recipe (16 keeps a tensor unquantized), pass it as EXL3_RECIPE.'
   log '  Time: not measured here, on one GB10 or with -d 0,1,... on a rented multi-GPU box. Disk: the output, and as much'
-  log '  again in the work dir. An interrupted run resumes: EXL3_RESUME=1 ./scripts/variant.sh convert IN OUT.'
+  log '  again in the work dir. An interrupted run resumes: EXL3_RESUME=1 ./scripts/variant.sh convert IN OUT. convert.py'
+  log '  takes --out_scales, -cb and -d from the command line even then, so the job'"'"'s own (its args.json) are passed again.'
 }
 
 # The free space convert needs: BYTES for the output and as much for the work dir (doc/convert.md), each on its
@@ -406,11 +444,10 @@ check_convert_disk() { # check_convert_disk BYTES OUT WORK
 
 cmd_convert() {
   local in=$1 out=$2 work report kind code text est=0 errs=0 recipe_text recipe_src recipe_file meta stock
-  local book head mtp vision scales protected key head_ref
+  local book head rhead mtp vision scales devices protected key head_ref
   local -a args=() runner=() extra=()
   [[ "$EXL3_RUNNER" =~ ^(venv|docker)$ ]] || fail E_CONFIG 'EXL3_RUNNER must be venv or docker.'
   [[ "$EXL3_RESUME" =~ ^[01]$ ]] || fail E_CONFIG 'EXL3_RESUME must be 0 or 1.'
-  [[ "$VARIANT_FORCE" =~ ^[01]$ ]] || fail E_CONFIG 'VARIANT_FORCE must be 0 or 1.'
   [[ -z "$EXL3_DEVICES" || "$EXL3_DEVICES" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail E_CONFIG 'EXL3_DEVICES must be GPU ids, comma-separated (e.g. 0,1,2,3).'
   for key in EXL3_HEAD_BITS EXL3_MTP_BITS; do
     [[ -z "${!key}" || "${!key}" =~ ^([1-8]|[123]\.5|16)$ ]] || fail E_CONFIG "$key must be 1-8, 1.5, 2.5, 3.5 (mul1) or 16 (convert.py)."
@@ -452,7 +489,7 @@ cmd_convert() {
   if [[ -n "$EXL3_RECIPE" ]]; then
     EXL3_RECIPE=$(realpath -m -- "$EXL3_RECIPE")
     [[ -f "$EXL3_RECIPE" ]] || fail E_VARIANT "EXL3_RECIPE: no such file: $EXL3_RECIPE"
-    recipe_text=$(cat -- "$EXL3_RECIPE"); recipe_src="your own"; recipe_file=$EXL3_RECIPE
+    recipe_text=$(cat -- "$EXL3_RECIPE"); recipe_src="your own (EXL3_RECIPE)"; recipe_file=$EXL3_RECIPE
   else
     stock=$(stock_dir)
     if [[ -n "$stock" ]]; then
@@ -467,20 +504,54 @@ cmd_convert() {
   meta=" $(sed -n 's/^# variant\.sh: //p' <<< "$recipe_text" | head -1) "
   field() { sed -n "s/.* $1=\([^ ]*\) .*/\1/p" <<< "$meta"; }
   book=$(field codebook); book=${book:-mul1}
-  head=${EXL3_HEAD_BITS:-$(field head_bits)}; head=${head:-6}
+  # The head: EXL3_HEAD_BITS, else the recipe's own top-level head_bits (convert.py's -hb outranks it, so the same
+  # value is passed), else the stock's from the recipe's variant.sh line; with none of them -hb is left out and
+  # convert.py takes its default, 6.
+  rhead=$(sed -n 's/^head_bits:[[:space:]]*\([^[:space:]#]*\).*/\1/p' <<< "$recipe_text" | head -1)
+  rhead=${rhead//[\"\']/}
+  if [[ -n "$rhead" && -z "$EXL3_HEAD_BITS" ]] && ! [[ "$rhead" =~ ^(([1-8]|16)(\.0+)?|[123]\.50*)$ ]]; then
+    fail E_VARIANT "The recipe's head_bits is $rhead: convert.py takes 1-8, 1.5, 2.5, 3.5 (mul1) or 16 (set EXL3_HEAD_BITS)."
+  fi
+  head=${EXL3_HEAD_BITS:-${rhead:-$(field head_bits)}}
   mtp=${EXL3_MTP_BITS:-$(field mtp_bits)}; [[ "$mtp" != none ]] || mtp=''
   vision=${EXL3_VISION_BITS:-$(field vision_bits)}; vision=${vision:-16}
   scales=$(field out_scales); [[ "$scales" =~ ^(auto|always|never)$ ]] || scales=''
+  devices=$EXL3_DEVICES
 
   if [[ "$EXL3_RESUME" == 1 ]]; then
+    # convert.py restores the job's widths, recipe and directories from WORK/args.json, but takes --out_scales,
+    # -cb and -d from this command line (their defaults: auto, mul1, GPU 0) even on a resume (exllamav3 prepare()).
+    # So the job's own values are passed again, read from its args.json; the rest of it would otherwise be
+    # quantized in another mode than its first modules, with no warning.
+    local rbook='' rscales='' rdevices=''
+    errs=0
+    report=$(python3 "$REPO_ROOT/scripts/variant.py" job "$work" --input "$in" --output "$out") \
+      || fail E_VARIANT "Cannot read $work/args.json (scripts/variant.py failed)."
+    while IFS=$'\t' read -r kind code text; do
+      case "$code" in
+        N_CODEBOOK) rbook=$text; continue ;;
+        N_OUT_SCALES) rscales=$text; continue ;;
+        N_DEVICES) rdevices=$text; continue ;;
+      esac
+      case "$kind" in
+        I) log "[$code] $text" ;;
+        W) warn "$code" "$text" ;;
+        E) warn "$code" "$text"; errs=$(( errs + 1 )) ;;
+      esac
+    done <<< "$report"
+    (( errs == 0 )) || fail E_VARIANT "Not resuming the job in $work ($errs problem(s) above)."
     args=(-w "$work" -r)
+    [[ -z "$rbook" ]] || args+=(-cb "$rbook")
+    [[ -z "$rscales" ]] || args+=(--out_scales "$rscales")
+    devices=${devices:-$rdevices}
   else
-    args=(-i "$in" -o "$out" -w "$work" -rcp "$recipe_file" -hb "$head")
+    args=(-i "$in" -o "$out" -w "$work" -rcp "$recipe_file")
+    [[ -z "$head" ]] || args+=(-hb "$head")
     [[ -z "$mtp" ]] || args+=(-mb "$mtp")
     args+=(-vb "$vision" -cb "$book")
     [[ -z "$scales" ]] || args+=(--out_scales "$scales")
   fi
-  [[ -z "$EXL3_DEVICES" ]] || args+=(-d "$EXL3_DEVICES")
+  [[ -z "$devices" ]] || args+=(-d "$devices")
   read -r -a extra <<< "$EXL3_EXTRA_ARGS"
   args+=("${extra[@]}")
   if [[ "$EXL3_RUNNER" == venv ]]; then
@@ -495,7 +566,16 @@ cmd_convert() {
 
   if [[ "$EXL3_RESUME" == 0 ]]; then
     log "[I_DISK] The output comes to about $(( est / 1073741824 + 1 )) GiB (the input's tensors at the recipe's widths: an estimate); the work dir needs as much again."
-    log "Recipe: $recipe_src. $([[ "$DRY_RUN" == 1 ]] && echo 'It would be' || echo 'Written to') $recipe_file:"
+    if [[ -n "$EXL3_RECIPE" ]]; then
+      log "Recipe: $recipe_src, $recipe_file:"
+      if [[ "$meta" != "  " ]]; then
+        log "  It carries a '# variant.sh:' line (from ./scripts/variant.sh recipe$([[ "$meta" != *' source=stock '* ]] || echo ', made from a stock checkpoint')): -cb, -mb, -vb and --out_scales follow it, as for the stock."
+      else
+        log "  It has no '# variant.sh:' line: -hb is its own head_bits (convert.py's 6 when it names none), -mb and --out_scales are left to convert.py (4, auto), -vb 16 keeps the vision tower bf16, -cb mul1."
+      fi
+    else
+      log "Recipe: $recipe_src. $([[ "$DRY_RUN" == 1 ]] && echo 'It would be' || echo 'Written to') $recipe_file:"
+    fi
     indent <<< "$recipe_text"
   fi
   log "exllamav3 at $EXL3_REF ($EXL3_RUNNER: $([[ "$EXL3_RUNNER" == venv ]] && echo "$EXL3_PYTHON, $EXL3_DIR" || echo "$EXL3_IMAGE")):"

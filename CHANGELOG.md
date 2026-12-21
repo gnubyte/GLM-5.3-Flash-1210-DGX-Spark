@@ -16,6 +16,15 @@
     unconfirmed), `-cb mul1 -hb 6 -mb 4 -vb 16`; `DRY_RUN=1` prints it, `EXL3_RESUME=1` resumes. Never run on a Spark
     or on real weights here: `scripts/tests/variant.sh` runs every subcommand on planted checkpoints and a stand-in
     `convert.py`, with no network.
+  - Review fixes: `DRY_RUN` and `VARIANT_FORCE` other than `0`/`1` are refused before anything runs (a `DRY_RUN=true`
+    convert used to start `convert.py`); `EXL3_RESUME=1` passes the job's own `--out_scales`, `-cb` and `-d` again
+    from its `args.json` (exllamav3's `prepare()` takes them from the command line even on a resume, so a `never` job
+    finished in `auto`) and refuses a resume naming another `MERGED_DIR`/`OUT_DIR` than the job; an `EXL3_RECIPE`
+    without a `# variant.sh:` line keeps its own `head_bits`; `check` refuses a layer whose routed experts mix
+    codebooks (patch 0055 `load()`); `convert` warns before converting when the merged checkpoint lacks
+    `tokenizer_config.json`, `generation_config.json` or `chat_template.jinja`; `use` + `stock` give `scripts/local.sh`
+    back byte for byte also without a final newline or with trailing blank lines. README step 7 now uses Periscope's
+    `score` and `compare` (one model at a time), since `lora eval` needs both sides serving at once.
 - **2026-12-16 (Spark Swapper's fork, `TP=1`)** -- Single-Spark stability after a box serving one agent went down hard
   after 15-35 minutes (no OOM-killer or thermal line, the old guard silent, ~4 GiB free at the `4.5 GiB` reserve). No
   change to `docker/` or `patches/engine/`: the image tag (`d9244d16f2dc` at the defaults) is unchanged, so no rebuild.

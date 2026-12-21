@@ -8,16 +8,22 @@ only. It never reads the weights themselves, never writes a file and never touch
                        checkpoint, the width it has there
   recipe-readme        the same from the README's description of the stock QUANT=2.5bpw checkpoint, when it is not on disk
   merged DIR           lines as for check: is DIR a merged, unquantized checkpoint exllamav3's convert.py can take
+  job WORK [--input IN --output OUT]
+                       lines as for check: the interrupted convert.py job in WORK (its args.json), and the settings a
+                       resume has to pass again (N_CODEBOOK, N_OUT_SCALES, N_DEVICES lines)
 
 Where each rule comes from:
   - the engine: patches/engine/0055 (admit(): quant_method exl3, codebook "mcg" or "mul1", bits and avg_bits 1-8;
     refusalFor()/halvesFor(): int16 trellis [K/16, N/16, 8 x k2], mcg whole bits only; readMarker()/matrixInfo(): one
-    int32 .mcg or .mul1 marker a module, no .out_scales tensors, non-expert sides multiples of 128, fp16 suh/svh) and
+    int32 .mcg or .mul1 marker a module, one codebook for all routed experts of a layer (load()), no .out_scales
+    tensors, non-expert sides multiples of 128, fp16 suh/svh) and
     0057 (linearSupported(): non-expert linears load natively when mul1 at 5 or 6 bits, else 0055 dequantizes them to
     bf16 at load);
   - start.sh and scripts/prepare.sh: model_type glm5_next, tokenizer.json, the effort line EFFORT_LINE=thinking rewrites;
   - exllamav3 at the commit variant.sh pins: the recipe format (conversion/allocation.py, convert_model.py), the module
-    keys (architecture/glm5_next.py) and how output scales are stored (folded into svh, no tensor of their own);
+    keys (architecture/glm5_next.py), how output scales are stored (folded into svh, no tensor of their own), the job
+    file a resume reads (convert_model.py prepare(): args.json; --out_scales, -cb and -d come from the command line
+    even on a resume) and the files the output gets from the input (conversion/compile.py: every non-tensor file);
   - README "Memory, Context & Concurrency": the stock checkpoint's TP=1 memory figures the size estimate starts from.
 Nothing here was run against a real GLM-5.3-Flash checkpoint: these are file-format checks on what a checkpoint says.
 """
@@ -242,6 +248,7 @@ def check(a):
         add("E", "E_EXL3", f"{len(out_scales)} *.out_scales tensor(s), e.g. {out_scales[0]}: the engine's EXL3 loader "
             "refuses them (patch 0055 matrixInfo)")
     bad, books = [], collections.Counter()
+    expert_books = collections.defaultdict(collections.Counter)   # layer -> codebook -> routed-expert modules
     widths = collections.defaultdict(collections.Counter)
     native = dequant = 0
     dequant_extra = 0                            # bytes a dequantized linear takes in memory beyond its trellis
@@ -284,12 +291,22 @@ def check(a):
             continue
         books[cb] += 1
         widths[cls][k2 / 2] += 1
+        if cls == "expert":
+            m = LAYER.search(mod)
+            expert_books[int(m.group(1)) if m else -1][cb] += 1
     if bad:
         eg = "; ".join(f"{m}: {w}" for m, w in bad[:3])
         add("E", "E_EXL3", f"{len(bad)} EXL3 module(s) the engine cannot read, e.g. {eg}")
+    mixed = {layer: cbs for layer, cbs in sorted(expert_books.items()) if len(cbs) > 1}
+    if mixed:
+        eg = "; ".join(f"layer {layer}: {dict(cbs)}" for layer, cbs in list(mixed.items())[:3])
+        add("E", "E_EXL3", f"the routed experts of {len(mixed)} layer(s) mix codebooks ({eg}): the engine reads one "
+            "codebook for all experts of a layer (patch 0055 load()). A resume that changed -cb does this: convert "
+            "again with one codebook")
     if books and book in CODEBOOKS and set(books) != {book}:
         add("W", "W_EXL3", f"the tensors' markers say {dict(books)} while quantization_config names {book}: the "
-            "engine follows each module's own marker (patch 0055)")
+            "engine follows each non-expert module's own marker and each layer's one expert codebook (patch 0055), "
+            "but the checkpoint was not made as its config says")
     if widths["expert"]:
         add("I", "I_EXL3", f"routed experts: {widths_text(widths['expert'])}")
         odd = sorted(b for b in widths["expert"] if b not in EXPERT_WIDTHS)
@@ -377,7 +394,8 @@ def check(a):
     for name, why in (("tokenizer_config.json", "the tokenizer's settings"),
                       ("generation_config.json", "the EOS ids the engine stops at (config.sh EXTRA_EOS)")):
         if not os.path.isfile(os.path.join(d, name)):
-            add("W", "W_MODEL", f"no {name} ({why}); copy it from the merged checkpoint")
+            add("W", "W_MODEL", f"no {name} ({why}); copy it from the base or stock checkpoint (convert.py copies "
+                "every non-tensor file of its input, so the merged checkpoint lacked it too)")
     tpl = os.path.join(d, "chat_template.jinja")
     base = effort_base(a.start_sh)
     if a.chat_template == "auto" and a.vision == 0 and a.effort_line == "thinking":
@@ -569,6 +587,15 @@ def merged(a):
     if not os.path.isfile(os.path.join(d, "tokenizer.json")):
         add("E", "E_INPUT", "no tokenizer.json (doc/convert.md: the input needs config.json, tokenizer.json and "
             "*.safetensors)")
+    # convert.py copies every non-tensor file of its input into OUT_DIR (conversion/compile.py) and nothing else, so
+    # what is missing here is missing there; check would only say so after the whole conversion.
+    for name, why in (("tokenizer_config.json", "the tokenizer's settings"),
+                      ("generation_config.json", "the EOS ids the engine stops at (config.sh EXTRA_EOS)"),
+                      ("chat_template.jinja", "the template start.sh serves with VISION=0 and rewrites with "
+                       "EFFORT_LINE=thinking (it stops without one)")):
+        if not os.path.isfile(os.path.join(d, name)):
+            add("W", "W_INPUT", f"no {name} ({why}): convert.py copies the input's non-tensor files into OUT_DIR, so "
+                "it would be missing there too; copy it here from the base or stock checkpoint first")
     tensors, total, nshards = read_shards(d, lambda kind, code, text: add(kind, "E_INPUT", text))
     lora = sorted(n for n in tensors if "lora_A" in n or "lora_B" in n or "lora_embedding" in n)
     if lora:
@@ -593,6 +620,58 @@ def merged(a):
     return lines
 
 
+def job(a):
+    """The convert.py job in WORK (its args.json, as exllamav3's prepare() saved it), for EXL3_RESUME=1: the codebook,
+    output-scale mode and devices it was started with, which convert.py takes from the command line again on a
+    resume (their parser defaults mul1, auto and GPU 0 when not given), and whether it converts the IN and OUT given."""
+    lines = []
+
+    def add(kind, code, text):
+        lines.append((kind, code, text))
+
+    path = os.path.join(a.dir, "args.json")
+    try:
+        j = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        add("E", "E_RESUME", f"{path} cannot be read as JSON ({e})")
+        return lines
+    if not isinstance(j, dict):
+        add("E", "E_RESUME", f"{path} is not an exllamav3 job file (not a JSON object)")
+        return lines
+    for key, mine, flag in (("in_dir", a.input, "MERGED_BF16_DIR"), ("out_dir", a.output, "OUT_DIR")):
+        saved = j.get(key)
+        if not isinstance(saved, str) or not saved:
+            add("E", "E_RESUME", f"args.json names no {key}: not a convert.py job")
+        elif mine and os.path.realpath(saved) != os.path.realpath(mine):
+            add("E", "E_RESUME", f"the job in {a.dir} converts {j.get('in_dir')} into {j.get('out_dir')}, not {mine} "
+                f"({flag}): resume it with EXL3_RESUME=1 ./scripts/variant.sh convert {j.get('in_dir')} "
+                f"{j.get('out_dir')}")
+    if j.get("out_scales_hessian"):
+        scales = "yaqa"
+    elif "apply_out_scales" in j and j["apply_out_scales"] in (True, False, None):
+        scales = {True: "always", False: "never", None: "auto"}[j["apply_out_scales"]]
+    else:
+        scales = ""
+        add("W", "W_RESUME", "args.json records no output-scale mode (apply_out_scales): convert.py resumes in auto, "
+            "which may not be the mode its first modules were quantized in")
+    book = j.get("codebook")
+    if book not in ("mcg", "mul1", "3inst"):
+        add("W", "W_RESUME", f"args.json records codebook {book!r}: convert.py resumes with mul1 (its default)")
+        book = ""
+    devices = j.get("devices")
+    devices = devices if isinstance(devices, str) and re.fullmatch(r"\d+(,\d+)*", devices) else ""
+    add("I", "I_RESUME", f"the job in {a.dir}: {j.get('in_dir')} into {j.get('out_dir')}, codebook {book or '?'}, "
+        f"output scales {scales or '?'}, head {j.get('head_bits', '?')} bits, recipe {j.get('recipe') or 'none'}, "
+        f"devices {devices or '?'}; resumed with the same codebook and output scales")
+    if book:
+        add("I", "N_CODEBOOK", book)
+    if scales:
+        add("I", "N_OUT_SCALES", scales)
+    if devices:
+        add("I", "N_DEVICES", devices)
+    return lines
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -612,6 +691,10 @@ def main():
     sub.add_parser("recipe-readme")
     m = sub.add_parser("merged")
     m.add_argument("dir")
+    j = sub.add_parser("job")
+    j.add_argument("dir")
+    j.add_argument("--input", default="")
+    j.add_argument("--output", default="")
     a = p.parse_args()
     if a.cmd == "recipe":
         recipe(a)
@@ -619,7 +702,7 @@ def main():
     if a.cmd == "recipe-readme":
         recipe_readme(a)
         return
-    for kind, code, text in (check(a) if a.cmd == "check" else merged(a)):
+    for kind, code, text in {"check": check, "merged": merged, "job": job}[a.cmd](a):
         print(f"{kind}\t{code}\t{text}")
 
 

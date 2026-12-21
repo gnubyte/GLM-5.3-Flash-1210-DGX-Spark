@@ -53,6 +53,8 @@ def write(path, tensors):
 
 
 def exl3(key, k, n, k2, cb=opt.get("cb", "mul1")):
+    if opt.get("mixcb") == "1" and key.endswith("layers.1.mlp.experts.1.down_proj"):
+        cb = "mcg"  # one routed expert of layer 1 on another codebook than its layer's others
     t = [(key + ".trellis", "I16", [k // 16, n // 16, 8 * k2]), (key + ".suh", "F16", [k]), (key + ".svh", "F16", [n])]
     if opt.get("marker") != "none":
         t.append((f"{key}.{cb}", "I32", [1]))
@@ -108,7 +110,8 @@ if opt.get("tokenizer") != "none":
     json.dump({"added_tokens": [{"id": 1000 + i, "content": s, "special": True} for i, s in enumerate(specials)],
                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}, open(os.path.join(d, "tokenizer.json"), "w"))
 json.dump({"tokenizer_class": "PreTrainedTokenizerFast"}, open(os.path.join(d, "tokenizer_config.json"), "w"))
-json.dump({"eos_token_id": [1014, 1004, 1005]}, open(os.path.join(d, "generation_config.json"), "w"))
+if opt.get("generation") != "none":
+    json.dump({"eos_token_id": [1014, 1004, 1005]}, open(os.path.join(d, "generation_config.json"), "w"))
 text = open(template, encoding="utf-8").read()
 if opt.get("template") == "changed":
     text = text.rstrip("\n") + "\n{#- trained with a template of my own -#}\n"
@@ -139,6 +142,8 @@ plant exl3 "$M/short" short=100
 plant exl3 "$M/huge" big_gib=150
 plant exl3 "$M/tight" big_gib=96.25
 plant merged "$M/lora" lora=1
+plant exl3 "$M/mixcb" expert_k2=4 mixcb=1
+plant merged "$M/nogen" generation=none
 
 # v [VAR=value]... -- ARGS: scripts/variant.sh in the copy, with only these in its environment. Output in $out, status
 # in $rc.
@@ -189,6 +194,7 @@ expect_check 'VISION=0 without the effort line' refuse 'lacks the effort line st
 expect_check 'VISION=1 serves the vision template (no effort line needed)' pass 'passes' -- check "$M/noeffort"
 expect_check '150 GiB does not fit one Spark' refuse 'it does not fit one Spark' -- check "$M/huge"
 expect_check '96.25 GiB leaves a small KV pool (a warning)' pass '[W_MEMORY]' -- check "$M/tight"
+expect_check "one layer's routed experts on two codebooks" refuse "routed experts of 1 layer(s) mix codebooks (layer 1: {'mul1': 5, 'mcg': 1})" -- check "$M/mixcb"
 v MEMORY_RESERVE_GIB=4.5 -- check "$M/tight"
 if (( rc == 0 )) && has '[I_MEMORY]' && has 'MEMORY_RESERVE_GIB=4.5' && ! has '[W_MEMORY]'; then
   ok 'check: MEMORY_RESERVE_GIB=4.5 leaves 96.25 GiB its room'
@@ -256,6 +262,45 @@ else no 'stock: own lines' "rc=$rc; $(diff "$LOCAL" "$tmp/mine.orig" || true); $
 v -- stock
 if (( rc == 0 )) && has 'nothing to take out' && [[ "$(backups)" == 3 ]]; then ok 'stock: twice changes nothing'
 else no 'stock: idempotent' "rc=$rc; $out"; fi
+
+# DRY_RUN is 0 or 1, as start.sh's validate_config has it: anything else is refused before anything is written.
+before=$(sum "$LOCAL")
+for dr in true yes 2; do
+  v DRY_RUN="$dr" -- use "$M/good" mine
+  if (( rc != 0 )) && has '[E_CONFIG] DRY_RUN must be 0 or 1.' && ! has 'Checking' && [[ "$(sum "$LOCAL")" == "$before" && "$(backups)" == 3 ]]; then
+    ok "use: DRY_RUN=$dr is refused before anything is read or written"
+  else no "use: DRY_RUN=$dr" "rc=$rc; backups $(backups); $out"; fi
+done
+v DRY_RUN=true -- stock
+if (( rc != 0 )) && has 'DRY_RUN must be 0 or 1.' && [[ "$(sum "$LOCAL")" == "$before" ]]; then ok 'stock: DRY_RUN=true is refused'
+else no 'stock: DRY_RUN=true' "rc=$rc; $out"; fi
+v VARIANT_FORCE=yes -- use "$M/noconfig" x
+if (( rc != 0 )) && has 'VARIANT_FORCE must be 0 or 1.' && [[ "$(sum "$LOCAL")" == "$before" ]]; then ok 'use: VARIANT_FORCE=yes is refused, not read as 0'
+else no 'use: VARIANT_FORCE=yes' "rc=$rc; $out"; fi
+
+# Byte for byte: a file without a final newline, and one ending in blank lines, come back exactly after use + stock;
+# use keeps them as they were before the block.
+for shape in nonl blanks onlyblanks; do
+  case "$shape" in
+    nonl) printf 'A=1' > "$LOCAL" ;;
+    blanks) printf 'A=1\n\n\n' > "$LOCAL" ;;
+    onlyblanks) printf '\n\n' > "$LOCAL" ;;
+  esac
+  cp "$LOCAL" "$tmp/shape.orig"
+  v -- use "$M/good" mine
+  rc_use=$rc
+  head -c "$(stat -c %s "$tmp/shape.orig")" "$LOCAL" > "$tmp/shape.head"
+  before_twice=$(sum "$LOCAL")
+  v -- use "$M/good" mine
+  twice=$( (( rc == 0 )) && has 'nothing to change' && [[ "$(sum "$LOCAL")" == "$before_twice" ]] && echo yes || echo no)
+  v -- stock
+  if (( rc_use == 0 && rc == 0 )) && [[ "$twice" == yes ]] && cmp -s "$tmp/shape.head" "$tmp/shape.orig" && cmp -s "$LOCAL" "$tmp/shape.orig" \
+    && [[ "$(cfg MODEL_SOURCE)" == download ]]; then
+    ok "use + stock: a local.sh with $shape comes back byte for byte"
+  else no "use + stock: $shape" "rc=$rc_use/$rc twice=$twice; $(od -c "$LOCAL" | head -3 | tr '\n' ' ')"; fi
+done
+rm -rf -- "$STATE"
+printf '%s\n' '# my Spark' 'PARALLEL=2' 'MODEL_DIR=/old/place' 'TENSORFOLD_API_KEY=not-a-real-key' > "$LOCAL"
 
 # Layering: the environment outranks local.sh, local.sh outranks .env (config.sh).
 v MODEL_DIR="$tmp/elsewhere" -- use "$M/good" mine
@@ -366,12 +411,66 @@ else no 'convert: non-empty out' "rc=$rc; $out"; fi
 v DRY_RUN=1 -- convert "$M/merged" "$M/stock"
 if (( rc != 0 )) && has 'a checkpoint this recipe serves or downloads'; then ok 'convert: never into the stock checkpoint'
 else no 'convert: into stock' "rc=$rc; $out"; fi
-mkdir -p "$tmp/job-work" && echo '{}' > "$tmp/job-work/args.json"
+# A job as exllamav3's prepare() saves it in WORK/args.json (the keys read here), started with --out_scales never.
+mkdir -p "$tmp/job-work"
+job() { # job OUT_SCALES CODEBOOK DEVICES [OUT_DIR]
+  printf '{"work_dir": "%s", "in_dir": "%s", "out_dir": "%s", "head_bits": 6, "mtp_bits": 4, "codebook": "%s", "devices": "%s", "recipe": "%s", "apply_out_scales": %s, "out_scales_hessian": false}\n' \
+    "$tmp/job-work" "$merged" "${4:-$tmp/out/c}" "$2" "$3" "$repo/.state/variant/recipe-c.yaml" "$1" > "$tmp/job-work/args.json"
+}
+job false mul1 0,1
 v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" -- convert "$M/merged" "$tmp/out/c"
 if (( rc != 0 )) && has 'holds an exllamav3 job already'; then ok 'convert: an existing job is not started over'; else no 'convert: job exists' "rc=$rc; $out"; fi
 v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" EXL3_RESUME=1 -- convert "$M/merged" "$tmp/out/c"
-if (( rc == 0 )) && has "convert.py -w $tmp/job-work -r"; then ok 'convert: EXL3_RESUME=1 plans convert.py -w WORK -r'
+if (( rc == 0 )) && has "convert.py -w $tmp/job-work -r -cb mul1 --out_scales never -d 0,1" && has 'output scales never'; then
+  ok "convert: EXL3_RESUME=1 passes the job's own output-scale mode, codebook and devices again (convert.py resets them)"
 else no 'convert: resume' "rc=$rc; $out"; fi
+job true mcg 0
+v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" EXL3_RESUME=1 EXL3_DEVICES=2,3 -- convert "$M/merged" "$tmp/out/c"
+if (( rc == 0 )) && has "convert.py -w $tmp/job-work -r -cb mcg --out_scales always -d 2,3"; then
+  ok 'convert: resume keeps an mcg job on mcg and its always mode; EXL3_DEVICES outranks the saved devices'
+else no 'convert: resume mcg' "rc=$rc; $out"; fi
+job null mul1 0
+v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" EXL3_RESUME=1 -- convert "$M/merged" "$tmp/out/c"
+if (( rc == 0 )) && has "convert.py -w $tmp/job-work -r -cb mul1 --out_scales auto -d 0"; then ok 'convert: resume of an auto job says auto'
+else no 'convert: resume auto' "rc=$rc; $out"; fi
+job false mul1 0 "$tmp/out/elsewhere"
+v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" EXL3_RESUME=1 -- convert "$M/merged" "$tmp/out/c"
+if (( rc != 0 )) && has "converts $merged into $tmp/out/elsewhere, not $tmp/out/c" && has 'Not resuming'; then
+  ok 'convert: a resume naming another OUT_DIR than the job is refused (check would look in the wrong place)'
+else no 'convert: resume other out' "rc=$rc; $out"; fi
+echo '{}' > "$tmp/job-work/args.json"
+v DRY_RUN=1 EXL3_WORK_DIR="$tmp/job-work" EXL3_RESUME=1 -- convert "$M/merged" "$tmp/out/c"
+if (( rc != 0 )) && has 'args.json names no out_dir: not a convert.py job'; then ok 'convert: an args.json that is no convert.py job is not resumed'
+else no 'convert: resume not a job' "rc=$rc; $out"; fi
+
+# EXL3_RECIPE: a copy of `variant.sh recipe` (its variant.sh line) follows the stock; a hand-written one keeps its own head.
+v -- recipe "$M/stock"
+printf '%s\n' "$out" > "$tmp/recipe-stock.yaml"
+v DRY_RUN=1 VARIANT_STOCK_DIR="$tmp/nowhere" EXL3_RECIPE="$tmp/recipe-stock.yaml" -- convert "$M/merged" "$tmp/out/e"
+if (( rc == 0 )) && has "-rcp $tmp/recipe-stock.yaml -hb 6 -mb 4 -vb 16 -cb mul1 --out_scales auto" && has 'made from a stock checkpoint' \
+  && ! has 'not on disk at'; then
+  ok "convert: EXL3_RECIPE made by variant.sh recipe on the Spark follows the stock with no stock on this box"
+else no 'convert: copied stock recipe' "rc=$rc; $out"; fi
+printf '%s\n' 'target_bpw: 2.6' 'head_bits: 5' 'tensors:' '  "*": 5' '  "*.mlp.experts.*": 2.5' > "$tmp/own-recipe.yaml"
+v DRY_RUN=1 EXL3_RECIPE="$tmp/own-recipe.yaml" -- convert "$M/merged" "$tmp/out/e"
+plan_line=$(grep -F 'convert.py -i' <<< "$out" || true); plan_line=${plan_line% }
+if (( rc == 0 )) && [[ "$plan_line" == *"-rcp $tmp/own-recipe.yaml -hb 5 -vb 16 -cb mul1" ]] && has "no '# variant.sh:' line"; then
+  ok "convert: a hand-written EXL3_RECIPE keeps its own head_bits (5, not 6); -mb and --out_scales are left to convert.py"
+else no 'convert: own recipe' "rc=$rc; $out"; fi
+v DRY_RUN=1 EXL3_RECIPE="$tmp/own-recipe.yaml" EXL3_HEAD_BITS=8 -- convert "$M/merged" "$tmp/out/e"
+if (( rc == 0 )) && has "-rcp $tmp/own-recipe.yaml -hb 8 -vb 16"; then ok 'convert: EXL3_HEAD_BITS outranks the recipe'
+else no 'convert: head override' "rc=$rc; $out"; fi
+printf '%s\n' 'target_bpw: 2.6' 'tensors:' '  "*": 5' > "$tmp/nohead-recipe.yaml"
+v DRY_RUN=1 EXL3_RECIPE="$tmp/nohead-recipe.yaml" -- convert "$M/merged" "$tmp/out/e"
+plan_line=$(grep -F 'convert.py -i' <<< "$out" || true); plan_line=${plan_line% }
+if (( rc == 0 )) && [[ "$plan_line" == *"-rcp $tmp/nohead-recipe.yaml -vb 16 -cb mul1" ]]; then ok "convert: a recipe without head_bits leaves -hb to convert.py"
+else no 'convert: no head' "rc=$rc; $out"; fi
+
+# The merged checkpoint's non-tensor files are what OUT_DIR gets: a missing one is said before converting.
+v DRY_RUN=1 -- convert "$M/nogen" "$tmp/out/f"
+if (( rc == 0 )) && has '[W_INPUT] no generation_config.json' && has 'from the base or stock checkpoint'; then
+  ok 'convert: a merged checkpoint without generation_config.json is pointed out before converting'
+else no 'convert: no generation_config' "rc=$rc; $out"; fi
 v -- convert "$M/merged" "$tmp/out/d"
 if (( rc != 0 )) && has '[E_DEPENDENCY] exllamav3 is not set up' && has "git clone https://github.com/turboderp-org/exllamav3.git $tmp/data/exllamav3"; then
   ok 'convert: without exllamav3, the set-up commands are printed, not run'
@@ -386,6 +485,12 @@ json.dump(args, open(os.environ["FAKE_LOG"], "w"))
 shutil.copytree(os.environ["FAKE_FROM"], args[args.index("-o") + 1], dirs_exist_ok=True)
 print(" -- Finished compiling model")
 PY
+for dr in true yes 2; do
+  v DRY_RUN="$dr" EXL3_DIR="$tmp/exl3" EXL3_PYTHON="$(command -v python3)" FAKE_LOG="$tmp/fake-dr.json" FAKE_FROM="$M/good" -- convert "$M/merged" "$tmp/out/dr"
+  if (( rc != 0 )) && has '[E_CONFIG] DRY_RUN must be 0 or 1.' && ! has 'Running:' && [[ ! -e "$tmp/fake-dr.json" && ! -e "$tmp/out/dr" && ! -e "$STATE/recipe-dr.yaml" ]]; then
+    ok "convert: DRY_RUN=$dr is refused: convert.py does not run and no recipe is written"
+  else no "convert: DRY_RUN=$dr" "rc=$rc; $out"; fi
+done
 v EXL3_DIR="$tmp/exl3" EXL3_PYTHON="$(command -v python3)" FAKE_LOG="$tmp/fake.json" FAKE_FROM="$M/good" -- convert "$M/merged" "$tmp/out/run"
 if (( rc == 0 )) && has 'convert.py finished' && has 'passes, 0 warning(s)' && python3 - "$tmp/fake.json" "$tmp/out/run" "$M/stock" <<'PY'
 import json, subprocess, sys
