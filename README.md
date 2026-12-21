@@ -186,6 +186,129 @@ Any exported `TF_*` or `TENSORFOLD_*` variable (including `TENSORFOLD_API_KEY`) 
 - **0095 (`TP=2` pieced BF16-partial deadlock fix):** `useBf16Part` now decides BF16-vs-fp32 partial exchange on the smallest rank share (`n / world`) instead of the calling rank's own share, fixing the deterministic 127-row piece NCCL/RoCE deadlock where rank 0 (64 rows) chose BF16 and rank 1 (63 rows) chose fp32 (issue #5).
 - **0096 (`TP=2` paired prefill prompt-cache mark fix):** `pairedRows` (`tailPairRa` and non-tail `pair4096`) and `takesTwo` now check `hasMarkIn` across the full paired span `(start, start + ra + rb)` rather than only chunk `a` `(start, start + ra]`, fixing skipped prompt-cache checkpoints (`cached_tokens: 0`) on TP=2 prompts whose marks land in chunk `b`.
 
+## Your own variant (private LoRA)
+
+TensorFold serves whole checkpoints: it neither loads LoRA adapters nor trains. A GLM-5.3-Flash of your own therefore reaches this Spark as a checkpoint: your LoRA merged into the weights, requantized to EXL3 the way the stock `2.5bpw` one is, and served with `MODEL_SOURCE=local`. [scripts/variant.sh](scripts/variant.sh) does the last steps (convert, check, switch) and switches back.
+
+**Why the training happens elsewhere.** GLM-5.3-Flash is a 320B-total / 18B-active MoE. Unsloth's documentation says bitsandbytes 4-bit QLoRA is not supported for MoE models (not re-read for this section), so the LoRA is a 16-bit one: about 640 GB of bf16 weights before activations and optimizer state. That means a rented multi-GPU box (8x H200/B200 class), never one 128 GB Spark. Z.AI's release (`zai-org/GLM-5.3-Flash`, config.sh `FP8=1`) is block FP8 (~306 GiB): the bf16 base you train on is that release dequantized, on the rented box.
+
+| Step | Where | How | Status |
+| :--- | :--- | :--- | :--- |
+| 1. Training data and recipe | your machine | `python -m periscope.packs lora recipe --model glm --route cloud --packs a,b --out DIR` | Periscope's side (its README) |
+| 2. Train a 16-bit LoRA | rented multi-GPU box | the recipe folder's training script | not run here |
+| 3. Merge it, shard by shard | the rented box, or the Spark | `python -m periscope.packs lora merge --base-hf BF16_DIR --adapter ADAPTER_DIR --out MERGED_DIR --dtype bf16` | low memory (one shard at a time); ~640 GB of disk in and as much out |
+| 4. Convert to EXL3 | wherever `MERGED_DIR` is, on a CUDA GPU | `DRY_RUN=1 ./scripts/variant.sh convert MERGED_DIR OUT_DIR`, then the same without `DRY_RUN` | flags from exllamav3's docs and source; never run here |
+| 5. Check it | the Spark | `./scripts/variant.sh check OUT_DIR` | tested here on planted checkpoints |
+| 6. Serve it | the Spark | `./scripts/variant.sh use OUT_DIR mine`, then `./start.sh restart` | the switch is tested here; the load on a GB10 is to check on the Spark |
+| 7. Compare with the stock | anywhere | `python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash ...` (below) | Periscope's side |
+| 8. Back to the stock | the Spark | `./scripts/variant.sh stock`, then `./start.sh restart` | tested here |
+
+`./scripts/variant.sh status` says what `./start.sh` would serve and where each setting comes from. `DRY_RUN=1` before any subcommand prints what it would change or run and changes nothing. Nothing in `variant.sh` downloads or uploads anything.
+
+### Convert (step 4)
+
+`./scripts/variant.sh convert MERGED_DIR OUT_DIR` checks that `MERGED_DIR` is a merged, unquantized GLM-5.3-Flash checkpoint (`config.json` with `Glm5NextForConditionalGeneration`, `tokenizer.json`, `*.safetensors`, no LoRA tensors left, not already EXL3), writes an exllamav3 per-tensor recipe to `.state/variant/recipe-<OUT_DIR name>.yaml` and runs exllamav3's `convert.py`. The recipe copies the stock checkpoint's widths tensor by tensor (read from its safetensors headers) when the stock is on disk (`VARIANT_STOCK_DIR`, default `$DATA_DIR/model` once `./start.sh` downloaded it); `./scripts/variant.sh recipe` prints it. Without the stock it follows this README's description: routed experts 2.5 bpw, everything else 6 bpw. (Periscope's `lora exl3-command --merged DIR --out DIR` prints a command for this step too; `variant.sh convert` is the one that copies the stock's widths and checks the result.)
+
+The command, as `DRY_RUN=1` prints it with the stock on disk:
+
+```sh
+$EXL3_PYTHON $EXL3_DIR/convert.py -i MERGED_DIR -o OUT_DIR -w OUT_DIR-work -rcp .state/variant/recipe-OUT.yaml \
+  -hb 6 -mb 4 -vb 16 -cb mul1 --out_scales auto
+```
+
+| Flag | Value | Rests on |
+| :--- | :--- | :--- |
+| `-i` / `-o` / `-w` | input, output, work dir | [doc/convert.md](https://github.com/turboderp-org/exllamav3/blob/master/doc/convert.md) (read at exllamav3 `4a6d9e22`, 1.7.5). `convert.py` overwrites `-o`, so `variant.sh` refuses a non-empty one, the stock checkpoint's directory and `MODEL_DIR`. |
+| `-rcp` | the recipe above | doc/convert.md and `conversion/allocation.py`: exact keys or wildcards, the last matching entry wins; half-bit widths (1.5/2.5/3.5) only on `mul1`. With the stock on disk: its own widths. Without: which non-expert tensors the stock keeps at 5 bits and which at 6 is not published, so all get 6 (**unconfirmed**). |
+| `-cb` | `mul1` | `convert.py`'s default; the stock is `mul1` (this README), and the engine reads `mcg` or `mul1` (patch 0055). |
+| `-hb` | `6`, or the stock's `lm_head` width | `convert.py`'s default (6); the README calls the stock's head 5/6-bit. |
+| `-vb` | `16` (bf16 tower), or the stock's tower width | `convert.py` would make GLM's vision tower 6-bit by default (`architecture/glm4v.py`). Whether this engine serves an EXL3 tower was not checked (**unconfirmed**), so it stays bf16 unless the stock's tower is EXL3. |
+| `-mb` | `4`, or the stock's MTP width | `convert.py`'s default; the MTP layers serve only with `DRAFTER=mtp`. |
+| `--out_scales` | the stock's setting when its `config.json` records one | exllamav3 folds output scales into `svh` and writes no `.out_scales` tensor, which the engine's loader refuses (patch 0055; read in exllamav3's `quantize.py`). Without the stock, the flag is left out (`convert.py`'s default, `auto`). |
+| `-d` | `EXL3_DEVICES` | e.g. `0,1,2,3,4,5,6,7` on the rented box; empty: GPU 0. |
+| `--no_swap` | not passed | `convert.py` turns it on by itself on integrated GPUs such as the GB10. |
+
+If `convert.py` stops with `Recipe is missing bitrates for ...`, exllamav3 quantizes tensors the stock keeps unquantized: add those key groups to a copy of the recipe (`16` keeps a tensor unquantized) and pass it as `EXL3_RECIPE=/path/recipe.yaml`.
+
+**Where to run it.** The rented box is the natural place: the merged bf16 copy is already there, exllamav3 publishes x86_64 CUDA wheels, and `EXL3_DEVICES` spreads the work over its GPUs; then copy only `OUT_DIR` (about the stock's ~95 GiB) to the Spark. On the Spark itself (aarch64, CUDA 13, `sm_121`), the torch wheel and exllamav3's CUDA extension (built at first import, needs `nvcc`) are **to check on the Spark**, and `MERGED_DIR` (~640 GB) has to be on its disk.
+
+**Set-up** (once, by hand; `variant.sh` prints these when exllamav3 is missing and never runs them; exllamav3's README, "Option 4 - With pip", with `cu130` chosen here for CUDA 13):
+
+```sh
+git clone https://github.com/turboderp-org/exllamav3.git ~/.cache/glm53-single-spark/exllamav3
+git -C ~/.cache/glm53-single-spark/exllamav3 checkout 4a6d9e2255f475bad2dee41a3e07c7e6783f3733
+python3 -m venv ~/.cache/glm53-single-spark/exllamav3-venv
+~/.cache/glm53-single-spark/exllamav3-venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+~/.cache/glm53-single-spark/exllamav3-venv/bin/python -m pip install -r ~/.cache/glm53-single-spark/exllamav3/requirements.txt
+```
+
+**Disk and time.** The output is about the stock's size, and the work dir needs as much again beside it (doc/convert.md); a real run checks the free space first. Conversion time was not measured, on one GB10 or on a rented box. An interrupted run resumes from its last checkpoint (every 120 s): `EXL3_RESUME=1 ./scripts/variant.sh convert MERGED_DIR OUT_DIR`. A finished run checks `OUT_DIR` at once.
+
+| Variable | Default | |
+| :--- | :--- | :--- |
+| `EXL3_RUNNER` | `venv` | `venv`: `EXL3_PYTHON` runs `EXL3_DIR/convert.py`; `docker`: the same inside `EXL3_IMAGE` (with `--gpus all`) |
+| `EXL3_DIR` / `EXL3_PYTHON` | `$DATA_DIR/exllamav3` / `$DATA_DIR/exllamav3-venv/bin/python` | the exllamav3 checkout (at `EXL3_REF`) and a Python with torch and its requirements |
+| `EXL3_REF` | `4a6d9e22...` | the commit whose flags were read; a checkout elsewhere gets a warning |
+| `EXL3_IMAGE` | empty | `EXL3_RUNNER=docker` needs one; none is named here because none was checked on a Spark |
+| `EXL3_DEVICES`, `EXL3_WORK_DIR`, `EXL3_RECIPE` | empty | `-d`; `-w` (default `OUT_DIR-work`); a recipe of your own |
+| `EXL3_HEAD_BITS`, `EXL3_MTP_BITS`, `EXL3_VISION_BITS` | empty | override `-hb`, `-mb`, `-vb` |
+| `EXL3_RESUME`, `EXL3_EXTRA_ARGS` | `0`, empty | resume the job in the work dir; more `convert.py` flags |
+| `VARIANT_STOCK_DIR` | `$DATA_DIR/model` | the stock checkpoint to copy widths from and compare with |
+| `VARIANT_FORCE` | `0` | `1`: `use` a checkpoint `check` refuses; convert into a non-empty `OUT_DIR` or short of disk |
+
+### Check (step 5)
+
+`./scripts/variant.sh check OUT_DIR` reads `config.json`, the tokenizer files and the safetensors headers (never the weights), and runs `start.sh`'s own reading of the checkpoint (prepare.sh's `inspect_model`). It refuses (exit 1) what the engine or one Spark would refuse:
+
+- `model_type` other than `glm5_next`, no `tokenizer.json`, a truncated shard or a shard the index names that is missing;
+- not EXL3, a codebook other than `mcg`/`mul1`, `bits`/`avg_bits` outside 1-8 (patch 0055 `admit`);
+- a trellis that is not int16 `[K/16, N/16, 8 x k2]`, a module without its `.mcg`/`.mul1` marker, half-bit widths on `mcg`, any `.out_scales` tensor, non-expert linears whose sides are not multiples of 128 or lack fp16 `suh`/`svh` (patch 0055);
+- a size that leaves no KV pool on one Spark: the estimate is the README's measured stock figures (100.29 GiB in memory, ~2.7 GiB of pool at `MEMORY_RESERVE_GIB=7`) plus the difference in bytes on disk, plus what the engine dequantizes to bf16 at load. It warns under 1.5 GiB of pool; `MEMORY_RESERVE_GIB` moves it;
+- with `VISION=0` and `EFFORT_LINE=thinking`, a `chat_template.jinja` without the effort line `start.sh` rewrites (`start.sh` would stop).
+
+It warns, without guessing which is right, when non-expert linears are not 5/6-bit `mul1` (patch 0057 loads those natively; others are dequantized to bf16: more memory, slower prompts), routed experts are at widths the GB10 kernels here were not written for (2, 2.5 and 4 bpw are), the vision tower is EXL3, the tokenizer lacks a special token the served template writes or differs from the stock's, or `chat_template.jinja` differs from the stock checkpoint's: with `VISION=1` `start.sh` serves [templates/glm-5.3-flash-vision.jinja](templates/glm-5.3-flash-vision.jinja) (the stock's own template with a media branch), so a LoRA trained with a template of its own needs `CHAT_TEMPLATE=/absolute/path`. Passing `check` means the files are what the engine reads; only the first `./start.sh` loads them on the GPU.
+
+### Use, stock and status (steps 6 and 8)
+
+`./scripts/variant.sh use OUT_DIR mine` runs `check` (and refuses on failure, unless `VARIANT_FORCE=1`), then writes this block at the end of `scripts/local.sh`:
+
+```sh
+# >>> scripts/variant.sh: your own variant (./scripts/variant.sh stock takes this block out) >>>
+MODEL_SOURCE=local
+MODEL_DIR=/data/glm-mine-exl3
+SERVED_NAME=GLM-5.3-Flash-mine
+# <<< scripts/variant.sh <<<
+```
+
+- `SERVED_NAME` is the engine's `--name`: clients (and the smoke test) ask for `GLM-5.3-Flash-mine`. `use OUT_DIR GLM-5.3-Flash` keeps the stock name for clients that expect it.
+- Every change first copies `scripts/local.sh` (it may hold `TENSORFOLD_API_KEY` or `HF_TOKEN`) to `.state/variant/local.sh.<UTC time>`, mode 600. Your own lines stay as they were: `stock` gives back the file byte for byte. The same `use` twice changes nothing.
+- The layering stays config.sh's: the block in `scripts/local.sh` outranks `.env`, and an exported `MODEL_DIR` (or `MODEL_SOURCE`, `SERVED_NAME`) outranks the block, which `use` and `status` point out. After writing, `use` reruns `validate_config` as `./start.sh` would and puts `scripts/local.sh` back if it refuses (for example `ABLIT=1`, which needs `MODEL_SOURCE=download`).
+- `MODEL_DIR` is in the context-fit key, so `CONTEXT=auto` probes the variant's window once. At `TP=2` the worker reads `WORKER_MODEL_DIR` (default: the same path): the variant has to be there too (untested).
+- `stock` takes the block out (and `scripts/local.sh` with it when nothing else is left); `./start.sh restart` downloads the published checkpoint first if it is not on disk.
+
+### Compare the variant with the stock (step 7)
+
+One Spark holds one ~100 GiB checkpoint, so the two runs take turns. While the stock serves, run Periscope's eval against it and keep its report:
+
+```sh
+python -m periscope.packs lora eval --url http://<spark>:8888/v1 --model GLM-5.3-Flash ...
+```
+
+Then `./scripts/variant.sh use OUT_DIR mine && ./start.sh restart`, and run the same with `--model GLM-5.3-Flash-mine`, against the stock run's report. The remaining flags (packs, `--godot`, `--n`, the baseline report) are Periscope's: `python -m periscope.packs lora eval --help` in your Periscope version.
+
+### Private data
+
+Packs built from personal copies (books) are for your private training only. The exported training data, the adapter, the merged checkpoint and the EXL3 one all carry that content: keep them on machines you control (a rented box only while you hold it, and wipe it after), and never push them to a model hub or share the variant's endpoint.
+
+### Limits
+
+- Nothing here was run on a Spark, on GLM-5.3-Flash weights or with exllamav3. [scripts/tests/variant.sh](scripts/tests/variant.sh) runs `check`, `use`, `stock`, `status`, `recipe` and `convert` on planted checkpoints (headers over zero bytes; sparse files stand in for the large ones) and a stand-in `convert.py`.
+- The stock checkpoint may have been made with another tool or exllamav3 version than the pinned one: `check` finds format-level differences; whether TensorFold's GB10 kernels serve exllamav3 1.7.5's output as they serve the stock is **to check on the Spark** (start it, then compare in step 7).
+- Without the stock on disk, the 5-vs-6-bit split, the vision tower's and the MTP layers' widths are this README's reading, not the stock's.
+- The memory estimate comes from the README's measured stock figures, not from a measurement of your checkpoint.
+- Conversion time, and building exllamav3 on aarch64 with CUDA 13, are unmeasured.
+- A LoRA on the routed experts is requantized to 2.5 bpw with them, so small expert deltas may not survive; attention, dense and shared-expert targets stay at 5/6 bits. That is reasoning, not a measurement.
+
 ## Logs & Troubleshooting
 
 - **Logs:** `logs/current/rank0.log` (archived on `./stop.sh` to `logs/glm53-spark-*.tar.gz`, keeping the newest 10).
