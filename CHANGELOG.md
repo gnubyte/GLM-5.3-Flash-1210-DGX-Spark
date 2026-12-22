@@ -1,5 +1,39 @@
 # Changelog
 
+- **2026-12-21 (your own variant, `TP=1`)** -- `scripts/variant.sh` serves a GLM-5.3-Flash of your own (a LoRA merged
+  into the weights and requantized to EXL3) instead of the published checkpoint, and switches back (README "Your own
+  variant (private LoRA)"). No change to `docker/`, `patches/engine/` or `start.sh`: the image tag is unchanged.
+  - `check DIR`: `start.sh`'s own `inspect_model`, then the engine's EXL3 rules from patches 0055/0057 read off the
+    safetensors headers (codebook `mcg`/`mul1`, bits 1-8, int16 trellis widths, `.mcg`/`.mul1` markers, no
+    `.out_scales`, native 5/6-bit `mul1` non-expert linears), a one-Spark memory estimate from the README's stock
+    figures, the tokenizer's special tokens and the chat template against the stock's (warnings, not guesses).
+  - `use DIR [NAME]` / `stock` / `status`: a marked block in `scripts/local.sh` (`MODEL_SOURCE=local`, `MODEL_DIR`,
+    `SERVED_NAME=GLM-5.3-Flash-NAME`); a mode-600 backup in `.state/variant/` before each change, idempotent,
+    `validate_config` rerun (and the file put back when it refuses), the environment > `local.sh` > `.env` layering
+    reported.
+  - `recipe` / `convert MERGED_DIR OUT_DIR`: exllamav3's `convert.py` (flags read at exllamav3 `4a6d9e22`, 1.7.5) with
+    a per-tensor recipe copying the stock checkpoint's widths when it is on disk (else experts 2.5 bpw and the rest 6,
+    unconfirmed), `-cb mul1 -hb 6 -mb 4 -vb 16`; `DRY_RUN=1` prints it, `EXL3_RESUME=1` resumes. Never run on a Spark
+    or on real weights here: `scripts/tests/variant.sh` runs every subcommand on planted checkpoints and a stand-in
+    `convert.py`, with no network.
+  - Review fixes: `DRY_RUN` and `VARIANT_FORCE` other than `0`/`1` are refused before anything runs (a `DRY_RUN=true`
+    convert used to start `convert.py`); `EXL3_RESUME=1` passes the job's own `--out_scales`, `-cb` and `-d` again
+    from its `args.json` (exllamav3's `prepare()` takes them from the command line even on a resume, so a `never` job
+    finished in `auto`) and refuses a resume naming another `MERGED_DIR`/`OUT_DIR` than the job; an `EXL3_RECIPE`
+    without a `# variant.sh:` line keeps its own `head_bits`; `check` refuses a layer whose routed experts mix
+    codebooks (patch 0055 `load()`); `convert` warns before converting when the merged checkpoint lacks
+    `tokenizer_config.json`, `generation_config.json` or `chat_template.jinja`; `use` + `stock` give `scripts/local.sh`
+    back byte for byte also without a final newline or with trailing blank lines. README step 7 now uses Periscope's
+    `score` and `compare` (one model at a time), since `lora eval` needs both sides serving at once.
+  - Follow-up: Periscope's `lora eval` now compares one endpoint at a time, so the README scores the stock before the
+    switch (new step 6, `--save-base-report`) and the variant after it (step 8, `--against-report latest`; steps 7 and 9
+    are `use` and `stock`), the Godot bench likewise (`godot bench` twice, then `godot bench-compare`), and shows
+    `evaluate_adapter(..., between_sides=...)` running `variant.sh use` and `start.sh restart` in between. New "Merge
+    (step 3)": Periscope's `lora merge` keeps the tensors the adapter does not touch in FP8, so a merge on the FP8
+    release is ~306 GiB plus a byte a weight for the adapted tensors (at most ~323 GiB for attention-only), not
+    ~640 GB of bf16. `convert` takes such a merge (block FP8 with `modules_to_not_convert` and `periscope-merge.json`)
+    without a warning, still warns for the release itself, leaves FP8 scales out of its output estimate, and says
+    `MERGED_DIR` instead of `MERGED_BF16_DIR`.
 - **2026-12-16 (Spark Swapper's fork, `TP=1`)** -- Single-Spark stability after a box serving one agent went down hard
   after 15-35 minutes (no OOM-killer or thermal line, the old guard silent, ~4 GiB free at the `4.5 GiB` reserve). No
   change to `docker/` or `patches/engine/`: the image tag (`d9244d16f2dc` at the defaults) is unchanged, so no rebuild.
